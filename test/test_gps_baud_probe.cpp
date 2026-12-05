@@ -42,8 +42,9 @@ bool touchPrefsSetBlob(const char*, const uint8_t*, size_t) { return true; }
 
 static void resetNvs() { nvs = {}; nvs.chosen = 0; }
 
-// A boot: the core opens Serial1 at touchPrefsGetGpsBaud(GPS_BAUD_RATE) (initBasicGPS),
-// then the provider begins. The receiver keeps talking at `true_baud`.
+// A boot on core 1.19: the provider's first begin() opens Serial1 at
+// touchPrefsGetGpsBaud(GPS_BAUD_RATE), as core 1.18's initBasicGPS() did before it.
+// The receiver keeps talking at `true_baud`.
 struct Board {
   HardwareSerial uart;
   mesh::RTCClock clock;
@@ -51,7 +52,6 @@ struct Board {
   uint32_t default_baud;
   Board(uint32_t true_baud, uint32_t def, bool keep_choice = true) : default_baud(def) {
     uart.true_baud = true_baud;
-    uart.begin(touchPrefsGetGpsBaud(def));
     gps = new WadaNmeaLocationProvider(uart, &clock, -1, -1, 18, 17, def, keep_choice);
     gps->begin();
   }
