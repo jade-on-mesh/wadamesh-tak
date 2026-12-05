@@ -4657,7 +4657,7 @@ bool MyMesh::setClientRepeat(bool on) {
     }
   }
   _prefs.client_repeat = on ? 1 : 0;
-  if (!savePrefs()) { _prefs = before; return false; }
+  if (!savePrefsOk()) { _prefs = before; return false; }
   if (on) rememberRadioForClientRepeat(before);
   else touchPrefsSetBlob(kClientRepeatKey, nullptr, 0);
   applyRadioPrefs(_prefs);
