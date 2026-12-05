@@ -40,13 +40,13 @@
 #endif
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "v1.18.0.1-touch"
+#define FIRMWARE_VERSION "v1.19.0-touch"
 #endif
 
 // The meshcomod release the pinned core is (scripts/release.sh reads it from the core's
 // own examples/companion_radio/MyMesh.h and refreshes this default; About shows it).
 #ifndef FIRMWARE_CORE_VERSION
-#define FIRMWARE_CORE_VERSION "v1.18.0.1"
+#define FIRMWARE_CORE_VERSION "v1.19.0"
 #endif
 
 #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
@@ -1290,7 +1290,8 @@ public:
 private:
 
 public:
-  bool savePrefs() { return _store->savePrefs(_prefs, sensors.node_lat, sensors.node_lon); }
+  bool savePrefsOk() { return _store->savePrefs(_prefs, sensors.node_lat, sensors.node_lon); }   // false: the write failed
+  void savePrefs() override { savePrefsOk(); }   // BaseChatMesh declares it since core 1.19
 
   // Client Repeat on: the main radio moves to the off-grid preset (918 MHz,
   // 250 kHz, SF11, CR 4/8 in the US; helpers/ClientRepeat.h) and remembers the
