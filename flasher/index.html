@@ -147,6 +147,15 @@ pre.log .e{color:#FF9C90} pre.log .w{color:#F0C96A} pre.log .o{color:#A6CC8A} pr
 .help{font-size:.9rem;color:var(--mut)}
 .help summary{cursor:pointer;color:var(--ink);font-weight:600}
 .help ul{margin:8px 0 0;padding-left:20px;display:flex;flex-direction:column;gap:6px}
+/* see MediaMesh live */
+.live{background:var(--surface);border:2px solid var(--accent);border-radius:12px;padding:18px 20px;display:flex;flex-wrap:wrap;align-items:center;gap:12px 20px}
+.live .lt{flex:1 1 320px;min-width:0;display:flex;flex-direction:column;gap:4px}
+.live h2{margin:0;font:700 1.2rem/1.2 var(--display)}
+.live p{margin:0;max-width:62ch}
+.live .btn.primary{flex:none}
+.live .join{flex:1 1 100%;max-width:none;border-top:1px solid var(--line);padding-top:12px;font-size:.95rem}
+.live .join a{font-weight:700}
+.live .join small{display:block;color:var(--mut);font-size:.85rem;margin-top:2px;overflow-wrap:anywhere}
 /* about MediaMesh */
 .about{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:20px;display:flex;flex-direction:column;gap:12px}
 .about h2{margin:0;font:700 1.2rem/1.2 var(--display)}
@@ -199,6 +208,16 @@ footer .wrap{display:flex;flex-wrap:wrap;gap:6px 18px}
       <iframe src="https://www.youtube-nocookie.com/embed/YB6AKfYkQNI?rel=0" title="CascadiaMesh: Introducing MediaMesh" loading="lazy" referrerpolicy="strict-origin-when-cross-origin" allow="accelerometer; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowfullscreen></iframe>
     </div>
   </details>
+
+  <section class="live" aria-labelledby="liveH">
+    <div class="lt">
+      <h2 id="liveH">See MediaMesh live</h2>
+      <p>Which repeaters carry photos and voice, how far clips get and where the gaps are, from the observers right now.</p>
+    </div>
+    <a class="btn primary" href="https://analyzer.cascadiamesh.org/#/analytics?tab=mediamesh" target="_blank" rel="noopener">MediaMesh overview ↗</a>
+    <p class="join">Come test with us on the <a href="meshcore://channel/add?name=%23mediamesh&amp;secret=b9ec7b4d14ca1f9b4b4bc4a5266e1512">#mediamesh</a> channel.
+      <small>The link adds it on a phone with the MeshCore app. To add it by hand: name <code>#mediamesh</code>, key <code>b9ec7b4d14ca1f9b4b4bc4a5266e1512</code>.</small></p>
+  </section>
 
   <section class="about" aria-labelledby="aboutH">
     <h2 id="aboutH">What is MediaMesh?</h2>
