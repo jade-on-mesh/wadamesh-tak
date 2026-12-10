@@ -1159,13 +1159,13 @@
 #endif
 
 // A one-line quote above a channel or room message that answers someone with a
-// leading "@[Name] " (#641). Not the T-LoRa Pager: its app slot is full.
+// leading "@[Name] " (#641). Off on every board: on the air a reply is only
+// "@[Name] text", the same as a mention (the official MeshCore app's Reply sends
+// exactly that), so the quote was a guess at which message it answers. Like the
+// official app and MeshCore Open TAK, such a message shows the @Name inline only.
+// A build can still turn it on with -DCAP_REPLY_QUOTE=1.
 #ifndef CAP_REPLY_QUOTE
-  #if defined(TLORA_PAGER)
-    #define CAP_REPLY_QUOTE 0
-  #else
-    #define CAP_REPLY_QUOTE 1
-  #endif
+  #define CAP_REPLY_QUOTE 0
 #endif
 
 // Settings > Keyboard > Emoji pack: download the SD emoji pack over Wi-Fi (#831).
