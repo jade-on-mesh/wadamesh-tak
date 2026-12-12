@@ -818,13 +818,16 @@ const Spectra = (() => {
     loaded = true; loading = null;
     const sel = $("sRelease"); sel.textContent = "";
     if (!releases.length) { const o = document.createElement("option"); o.textContent = "Couldn't load the release list"; sel.append(o); }
-    releases.forEach((r, i) => {
+    // Pre-releases (test builds) are listed but never picked by default.
+    const stable = releases.find(r => !r.prerelease) || releases[0] || null;
+    releases.forEach(r => {
       const o = document.createElement("option"); o.value = r.tag_name;
       const d = r.published_at ? new Date(r.published_at).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : "";
-      o.textContent = (r.name || r.tag_name) + (d ? ` · ${d}` : "") + (i === 0 ? " · newest" : "") + (r.prerelease ? " · pre-release" : "");
+      o.textContent = (r.name || r.tag_name) + (d ? ` · ${d}` : "") + (r === stable ? " · newest" : "") + (r.prerelease ? " · test build" : "");
       sel.append(o);
     });
-    rel = releases[0] || null;
+    rel = stable;
+    if (rel) sel.value = rel.tag_name;
     sel.onchange = () => { rel = releases.find(r => r.tag_name === sel.value); if (S.tab === "spectra") refreshTarget(); };
     if (S.tab === "spectra") refreshTarget();
   }
