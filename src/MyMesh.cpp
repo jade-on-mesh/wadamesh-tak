@@ -732,7 +732,7 @@ bool MyMesh::handleMeshcomodCommand(const char* text, int text_len) {
     // itself (#383). A frozen clock and a live one print the same digits, so the
     // digits alone were never a diagnosis.
     n += snprintf(r + n, sizeof r - n, "\nsource: %s", rtc_clock.sourceName());
-#if defined(TLORA_PAGER) || defined(HAS_THINKNODE_M9)
+#if defined(TLORA_PAGER) || defined(HAS_THINKNODE_M9) || defined(LILYGO_TDECK)
     snprintf(r + n, sizeof r - n, "\nrtc: %s %s%s", hw_rtc.chipName(),
              HardwareRtcClock::statusName(hw_rtc.status()),
              hw_rtc.writeConfirmed() ? " (write verified)" : "");
@@ -1714,6 +1714,31 @@ void MyMesh::advanceHistoryClientsAfterV3Broadcast(uint32_t seq) {
       history_clients[i].last_delivered_seq = seq;
       markSyncCursorsDirty();
     }
+  }
+}
+
+// A received message, channel post or channel datagram, as it arrives. Stock companion
+// firmware only queues it and sends the PUSH_CODE_MSG_WAITING tickle; the frame itself
+// reaches the app as the reply to CMD_SYNC_NEXT_MESSAGE, and stock apps read every
+// 0x10/0x11/0x1B as "one item taken, ask for the next". Writing it live to those apps as
+// well left it in their queue, so they got it a second time on the sync the tickle starts
+// (#975, KiekR). So only apps that asked for live pushes (mccli / meshcomod clients) get it
+// now, and their history cursor moves past it; every other app takes it from the queue.
+void MyMesh::pushLiveToLiveClients(const uint8_t frame[], int len, uint32_t hist_seq) {
+  MultiTransportCompanionInterface* mt = MultiTransportCompanionInterface::instance();
+  if (mt && (const void*)mt == (const void*)_serial) {
+    auto wants_live = [](const char* client_id, void* ctx) {
+      return static_cast<const MyMesh*>(ctx)->shouldAdvanceClientAfterV3Broadcast(client_id);
+    };
+    if (mt->writeFrameToClients(frame, len, wants_live, this) && hist_seq != 0 &&
+        _serial->companionUnsolicitedPushesBroadcastToAll()) {
+      advanceHistoryClientsAfterV3Broadcast(hist_seq);
+    }
+    return;
+  }
+  if (_serial->writeFrameToAll(frame, len) == (size_t)len && hist_seq != 0 &&
+      _serial->companionUnsolicitedPushesBroadcastToAll()) {
+    advanceHistoryClientsAfterV3Broadcast(hist_seq);
   }
 }
 
@@ -3406,10 +3431,7 @@ void MyMesh::queueMessage(const ContactInfo &from, uint8_t txt_type, mesh::Packe
   uint32_t hist_seq = addToHistoryRing(out_frame, i);
 
   if (_serial->isConnected()) {
-    if (_serial->writeFrameToAll(out_frame, i) == (size_t)i && hist_seq != 0 &&
-        _serial->companionUnsolicitedPushesBroadcastToAll()) {
-      advanceHistoryClientsAfterV3Broadcast(hist_seq);
-    }
+    pushLiveToLiveClients(out_frame, i, hist_seq);
     uint8_t frame[1];
     frame[0] = PUSH_CODE_MSG_WAITING; // send push 'tickle'
     _serial->writeFrameToAll(frame, 1);
@@ -3693,10 +3715,7 @@ void MyMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packe
   i += tlen;
   uint32_t hist_seq = addToHistoryRing(out_frame, i);
   if (_serial->isConnected()) {
-    if (_serial->writeFrameToAll(out_frame, i) == (size_t)i && hist_seq != 0 &&
-        _serial->companionUnsolicitedPushesBroadcastToAll()) {
-      advanceHistoryClientsAfterV3Broadcast(hist_seq);
-    }
+    pushLiveToLiveClients(out_frame, i, hist_seq);
     uint8_t frame[1];
     frame[0] = PUSH_CODE_MSG_WAITING; // send push 'tickle'
     _serial->writeFrameToAll(frame, 1);
