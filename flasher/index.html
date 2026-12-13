@@ -971,7 +971,9 @@ async function installStm32(t) {
     if (usb) {
       setPhase("Starting the node's bootloader", 0, "");
       await openOr(115200, "none");
-      await link.say(""); await sleep(200); link.buf.length = 0;
+      // Two Enters: a node asleep in radio.irq stop loses the first character that wakes it
+      // and would read junk + "bootloader"; the second Enter ends that junk line first.
+      await link.say(""); await sleep(200); await link.say(""); await sleep(200); link.buf.length = 0;
       await link.say("bootloader");
       const reply = await link.text(1500); showNode(reply);
       await link.close(); await sleep(300);
