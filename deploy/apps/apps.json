@@ -17,6 +17,14 @@
       "desc": "How busy the channel is: the live load, average, peak, a filled chart with the duty ceiling and the rx/tx split. Keeps a Home widget with the channel load while it runs."
     },
     {
+      "id": "calc",
+      "name": "Calc+",
+      "ver": "1.0",
+      "released": "2026-12-06",
+      "desc": "Scientific calculator with full expression entry, tap-to-position editing, Deg/Rad toggle, decimal rounding (NA/0/1/2/3), history and memory.",
+      "seed": false
+    },
+    {
       "id": "snake",
       "name": "Snake",
       "ver": "1.0",
@@ -211,8 +219,8 @@
     {
       "id": "repsheard",
       "name": "Reps Heard",
-      "ver": "1.0",
-      "released": "2026-11-29",
+      "ver": "1.1",
+      "released": "2026-12-04",
       "radio": "own",
       "desc": "The repeaters your radio hears: signal, packet count and last heard. Also lists repeaters seen only in packet paths. Select one for details.",
       "icon": "list",
@@ -221,8 +229,8 @@
     {
       "id": "linkmeter",
       "name": "Link Meter",
-      "ver": "1.0",
-      "released": "2026-11-29",
+      "ver": "1.1",
+      "released": "2026-12-04",
       "radio": "own",
       "desc": "Live signal from one contact: RSSI, SNR, a peak-hold bar and a history trace for aiming an antenna or fox-hunting. Can ignore relayed packets.",
       "icon": "signal",
@@ -231,8 +239,8 @@
     {
       "id": "advertlog",
       "name": "Advert Log",
-      "ver": "1.0",
-      "released": "2026-11-29",
+      "ver": "1.1",
+      "released": "2026-12-04",
       "radio": "own",
       "desc": "Nodes heard advertising, with signal and hops; marks those not in your contacts. Select one for details.",
       "icon": "bell",
@@ -241,8 +249,8 @@
     {
       "id": "advpaths",
       "name": "Adv Paths",
-      "ver": "1.0",
-      "released": "2026-11-29",
+      "ver": "1.1",
+      "released": "2026-12-04",
       "radio": "own",
       "desc": "The routes each node's adverts arrive by: repeaters in order, with counts and when last used.",
       "icon": "list",
@@ -251,8 +259,8 @@
     {
       "id": "packetlog",
       "name": "Packet Log",
-      "ver": "1.0",
-      "released": "2026-11-29",
+      "ver": "1.1",
+      "released": "2026-12-04",
       "radio": "own",
       "desc": "Each received frame: type, signal, hops and age. Filter by type; select a frame for its route and path.",
       "icon": "list",
@@ -271,8 +279,8 @@
     {
       "id": "hopcounts",
       "name": "Hop Counts",
-      "ver": "1.0",
-      "released": "2026-11-29",
+      "ver": "1.1",
+      "released": "2026-12-04",
       "radio": "own",
       "desc": "How many repeaters flooded frames came through, as bars over the last 5, 15 or 60 minutes, with the average.",
       "icon": "chart",
@@ -291,8 +299,8 @@
     {
       "id": "hashclash",
       "name": "Hash Clash",
-      "ver": "1.0",
-      "released": "2026-11-29",
+      "ver": "1.1",
+      "released": "2026-12-04",
       "desc": "Repeaters in your contacts whose keys start with the same byte, so packet paths cannot tell them apart.",
       "icon": "search",
       "seed": false
@@ -300,8 +308,8 @@
     {
       "id": "meshlinks",
       "name": "Mesh Links",
-      "ver": "1.0",
-      "released": "2026-11-29",
+      "ver": "1.1",
+      "released": "2026-12-04",
       "radio": "own",
       "desc": "Which repeaters relay for which, from the paths of flooded packets. Select a repeater for its neighbours.",
       "icon": "group",
@@ -310,8 +318,8 @@
     {
       "id": "snrtrend",
       "name": "SNR Trend",
-      "ver": "1.0",
-      "released": "2026-11-29",
+      "ver": "1.1",
+      "released": "2026-12-04",
       "radio": "own",
       "desc": "A chart of one repeater's SNR over the last hour, minute by minute, against the decode floor.",
       "icon": "signal",
@@ -320,8 +328,8 @@
     {
       "id": "talkers",
       "name": "Talkers",
-      "ver": "1.0",
-      "released": "2026-11-29",
+      "ver": "1.1",
+      "released": "2026-12-04",
       "radio": "own",
       "desc": "Which repeaters take up the channel: packets, estimated airtime and share over the last 5, 15 or 60 minutes.",
       "icon": "radio",
@@ -330,8 +338,8 @@
     {
       "id": "nodepairs",
       "name": "Node Pairs",
-      "ver": "1.0",
-      "released": "2026-11-29",
+      "ver": "1.1",
+      "released": "2026-12-04",
       "radio": "own",
       "desc": "Which pairs of nodes exchange addressed frames: packets and share over the last 5, 15 or 60 minutes.",
       "icon": "group",
@@ -350,8 +358,8 @@
     {
       "id": "chanstats",
       "name": "Chan Stats",
-      "ver": "1.0",
-      "released": "2026-11-29",
+      "ver": "1.1",
+      "released": "2026-12-04",
       "desc": "Messages per channel over the last 5, 15 or 60 minutes, and who sent them. Counts only; no message text is kept.",
       "requires": "sdk_ext",
       "icon": "message",
@@ -360,8 +368,8 @@
     {
       "id": "msgpaths",
       "name": "Msg Paths",
-      "ver": "1.0",
-      "released": "2026-11-29",
+      "ver": "1.1",
+      "released": "2026-12-04",
       "desc": "The repeater routes channel messages take to reach you, per sender, with counts. No message text is kept.",
       "requires": "sdk_ext",
       "icon": "message",
@@ -370,8 +378,8 @@
     {
       "id": "homereps",
       "name": "Home Reps",
-      "ver": "1.0",
-      "released": "2026-11-29",
+      "ver": "1.1",
+      "released": "2026-12-04",
       "desc": "Which repeater each sender's channel messages enter the mesh by, with counts. No message text is kept.",
       "requires": "sdk_ext",
       "icon": "group",
@@ -380,8 +388,8 @@
     {
       "id": "repcheck",
       "name": "Rep Check",
-      "ver": "1.0",
-      "released": "2026-11-29",
+      "ver": "1.1",
+      "released": "2026-12-04",
       "radio": "own",
       "desc": "Traces a set of repeaters one by one on Start: round trip, signal both ways, hops. Transmits one trace each.",
       "requires": "sdk_ext",
@@ -391,8 +399,8 @@
     {
       "id": "linktest",
       "name": "Link Test",
-      "ver": "1.0",
-      "released": "2026-11-29",
+      "ver": "1.1",
+      "released": "2026-12-04",
       "radio": "own",
       "desc": "Traces one repeater repeatedly on Start and charts the signal both ways and losses. Transmits one trace per interval.",
       "requires": "sdk_ext",
@@ -402,8 +410,8 @@
     {
       "id": "meshdepth",
       "name": "Mesh Depth",
-      "ver": "1.0",
-      "released": "2026-12-02",
+      "ver": "1.1",
+      "released": "2026-12-04",
       "radio": "own",
       "desc": "How many hops away each advertising node is: fewest and most hops per node, and nodes per distance as bars.",
       "icon": "chart",
@@ -412,8 +420,8 @@
     {
       "id": "backbone",
       "name": "Backbone",
-      "ver": "1.0",
-      "released": "2026-12-02",
+      "ver": "1.1",
+      "released": "2026-12-04",
       "radio": "own",
       "desc": "Repeaters ranked by how many flood paths they are on, over the last 5, 15 or 60 minutes.",
       "icon": "chart",
@@ -422,8 +430,8 @@
     {
       "id": "routeflap",
       "name": "Route Flap",
-      "ver": "1.0",
-      "released": "2026-12-02",
+      "ver": "1.1",
+      "released": "2026-12-04",
       "radio": "own",
       "desc": "Nodes whose adverts keep arriving by a different route, with the number of changes. Select one for its routes.",
       "icon": "list",
@@ -442,8 +450,8 @@
     {
       "id": "echotest",
       "name": "Echo Test",
-      "ver": "1.0",
-      "released": "2026-12-02",
+      "ver": "1.1",
+      "released": "2026-12-04",
       "radio": "own",
       "desc": "Posts one test message to a channel on Send and lists the repeaters heard repeating it, with signal.",
       "requires": "sdk_ext",
@@ -453,9 +461,74 @@
     {
       "id": "gpsstatus",
       "name": "GPS Status",
+      "ver": "1.1",
+      "released": "2026-12-03",
+      "desc": "GPS satellites: signal bars, sky plot, fix details and raw NMEA lines. Turn the GPS saver and Battery saver off.",
+      "icon": "gps",
+      "seed": false
+    },
+    {
+      "id": "interfere",
+      "name": "Interfere",
       "ver": "1.0",
-      "released": "2026-12-02",
-      "desc": "GPS satellites: signal bars, sky plot, fix details and raw NMEA lines.",
+      "released": "2026-12-06",
+      "radio": "own",
+      "desc": "Share of time the channel is busy with something that is not the mesh, minute by minute over the last hour.",
+      "icon": "signal",
+      "seed": false
+    },
+    {
+      "id": "flooders",
+      "name": "Flooders",
+      "ver": "1.0",
+      "released": "2026-12-06",
+      "radio": "own",
+      "desc": "Which nodes send the most: packets, airtime and share per origin, with a mark on those over a rate you set.",
+      "icon": "list",
+      "seed": false
+    },
+    {
+      "id": "linkcalc",
+      "name": "Link Calc",
+      "ver": "1.0",
+      "released": "2026-12-05",
+      "desc": "Offline repeater siting, Fresnel profile, LoRa link budget, antenna cuts and solar battery calculator.",
+      "icon": "signal",
+      "seed": false
+    },
+    {
+      "id": "meshchess",
+      "name": "Mesh Chess",
+      "ver": "1.0",
+      "released": "2026-12-05",
+      "desc": "Turn-based chess over MeshCore direct messages or local pass-and-play, with full rules and board sync.",
+      "icon": "game",
+      "seed": false
+    },
+    {
+      "id": "battleship",
+      "name": "Battleship",
+      "ver": "1.0",
+      "released": "2026-12-05",
+      "desc": "Turn-based naval combat over MeshCore DMs with SHA-256 fair-play checks, plus AI and pass-and-play.",
+      "icon": "game",
+      "seed": false
+    },
+    {
+      "id": "meshcache",
+      "name": "Mesh Cache",
+      "ver": "1.0",
+      "released": "2026-12-05",
+      "desc": "Offline GPX/LOC geocaching with radar compass, offline map, field notes, LoRa Mesh-Cache sharing, dead drops, and foxhunt.",
+      "icon": "map",
+      "seed": false
+    },
+    {
+      "id": "weather",
+      "name": "Weather",
+      "ver": "1.0",
+      "released": "2026-12-06",
+      "desc": "Hourly, tomorrow and 7-day forecast for your GPS position, with a Home widget.",
       "icon": "gps",
       "seed": false
     }

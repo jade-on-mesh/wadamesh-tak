@@ -230,6 +230,9 @@ static_assert(ChannelSenderSplit::kMaxWireName >= (size_t)UITask::MAX_SENDER_NAM
   #if defined(HAS_TDISPLAY_P4_KEYBOARD)
     #include <P4Keyboard.h>   // clip-on keyboard expansion (variants/tdisplay_p4)
   #endif
+  #if defined(HAS_TDISPLAY_P4)
+    #include <P4Imu.h>        // accelerometer for auto-rotate (#968)
+  #endif
   #include "BleKeyboard.h"   // external Bluetooth keyboard (self-gated on CAP_BLE_KEYBOARD)
   #if CAP_BLE_KEYBOARD
     #include "../helpers/esp32/MultiTransportCompanionInterface.h"
@@ -701,6 +704,8 @@ static constexpr TouchPalette kDayPalette = {
   0x6B7A84, 0xDCE3E8, 0x0A7F74,
 };
 
+// High contrast keeps colour only where it means something (status, chat direction,
+// links); the accent roles (surface, border, glow) are plain black, white and grey.
 static constexpr TouchPalette kDayHighContrastPalette = {
   0xFFFFFF, 0xFFFFFF, 0x000000, 0x202020,
   0xFFFFFF, 0xE0E0E0, 0x004C99, 0xFFF0A8,
@@ -708,9 +713,9 @@ static constexpr TouchPalette kDayHighContrastPalette = {
   0x005A26, 0x5C4600, 0xA00018,
   0x005EA8,
   0x000000, 0xFFFFFF, 0xFFFFFF, 0xD6D6D6, 0xE5E5E5,
-  0xD8F3F0, 0x005A52, 0x000000, 0x202020,
+  0xE5E5E5, 0x000000, 0x000000, 0x202020,
   0xFFFFFF, 0xD9D9D9, 0x404040, 0xFFFFFF,
-  0x404040, 0xBFBFBF, 0x005A52,
+  0x404040, 0xBFBFBF, 0x000000,
 };
 
 static constexpr TouchPalette kNightHighContrastPalette = {
@@ -720,9 +725,9 @@ static constexpr TouchPalette kNightHighContrastPalette = {
   0x55FF8A, 0xFFD400, 0xFF5A70,
   0x005EA8,
   0xFFFFFF, 0x000000, 0x000000, 0x202020, 0x303030,
-  0x003B36, 0x58FFF0, 0x404040, 0xFFFFFF,
+  0x202020, 0xFFFFFF, 0x404040, 0xFFFFFF,
   0x101010, 0x303030, 0x404040, 0x000000,
-  0xBFBFBF, 0x303030, 0x58FFF0,
+  0xBFBFBF, 0x303030, 0xFFFFFF,
 };
 
 // Fixed navigation (#924): paged menus instead of scrolling ones, a per-device choice
@@ -4040,6 +4045,12 @@ static uint8_t   s_ui_rotation       = 0;
 // landscape (ROT_270) is the panel's own 0 and the rest follow a quarter turn on (#701).
 static uint8_t   s_lvgl_base_rot     = 0;
 #endif
+#if defined(HAS_TDISPLAY_P4)
+// Accelerometer auto-rotate mode (#968): 0 off, 1 flip only (live half turns
+// within the current aspect), 2 full (also offers a restart across aspects).
+// -1 until first read from touchPrefsGetAutoRotate().
+static int8_t    s_auto_rot_mode     = -1;
+#endif
 
 // The rotation the keyboard should use when shown: if the UI has a base orientation
 // other than plain portrait (a landscape, or Portrait 180), keep it; otherwise honour
@@ -5487,6 +5498,7 @@ static uint8_t s_m9_cc_screenshot_up = CC_NAV_THEME;
 static lv_obj_t* s_cc_env_label = nullptr;   // Expansion-Kit local-env line in the control center
 #endif
 static lv_obj_t* s_cc_sys_label = nullptr;   // CPU/RAM/PSRAM/IP line; refreshed live while CC open
+static bool      s_cc_scrolls   = false;     // the open panel is taller than the screen and scrolls (#964)
 static void ccBuildSysInfo(char* buf, size_t n);   // fwd-decl; defined with the CC helpers below
 static void closeControlCenter();   // defined in the control-center section below
 static void openControlCenter();    // defined in the control-center section below (early decl for the M9 CTRL key)
@@ -11135,7 +11147,9 @@ static void applySwipeGesture(int8_t swipe_x, int8_t swipe_y) {
   // that e.g. dragging its brightness slider can't also switch the tab
   // underneath the card. swipe_y < 0 == upward (see TDeckTouch swipe sign).
   if (s_cc_root) {
-    if (swipe_y < 0) closeControlCenter();
+    // A panel too tall for the screen scrolls (#964): an upward drag there is the
+    // scroll, so it closes from the backdrop / Back instead.
+    if (swipe_y < 0 && !s_cc_scrolls) closeControlCenter();
     return;
   }
   // Popups floating over the app drawer (or any tab): swallow the swipe so it
@@ -11173,6 +11187,23 @@ static void applySwipeGesture(int8_t swipe_x, int8_t swipe_y) {
 
 static lv_obj_t* s_chat_msgs_scroll_obj = nullptr;  // active virt chat scroll container
 
+// True while one of the chat list's own corrective scrolls is running (the end-of-scroll
+// clamp, the 1:1 remap, the end-of-scroll re-anchor). lv_obj_scroll_to_y(LV_ANIM_OFF)
+// sends SCROLL and SCROLL_END from inside the call, so each correction ran the other two
+// handlers, and they answered with a correction of their own: the clamp pulled the list
+// back, the remap read that as a finger move and pushed it out again, a little less far
+// each time. That nesting only ends when the two agree, about 80 levels deep on a long
+// history, and the loop task's 9 KB stack holds 12 (#958: T-Deck coredump with sp below
+// the stack base, 8 identical cycles on the stack, then a panic in malloc on the block
+// header the overflow had overwritten). While this is set the handlers only follow the
+// scroll; none of them starts another one.
+static bool s_chat_scroll_correcting = false;
+struct ChatScrollCorrection {
+  const bool was = s_chat_scroll_correcting;
+  ChatScrollCorrection() { s_chat_scroll_correcting = true; }
+  ~ChatScrollCorrection() { s_chat_scroll_correcting = was; }
+};
+
 #ifndef TRACE_MESSAGE_SCROLL_ACTIVITY
 #define TRACE_MESSAGE_SCROLL_ACTIVITY 0
 #endif
@@ -11204,8 +11235,15 @@ static void scrollClampOnEndCb(lv_event_t* e) {
   // clamp doesn't fire a second SCROLL_END that races virt re-render.
   const bool     is_chat_msgs = (s_chat_msgs_scroll_obj == obj);
   const lv_anim_enable_t anim = is_chat_msgs ? LV_ANIM_OFF : uiAnimOn();
-  if (sy < 0) lv_obj_scroll_to_y(obj, 0, anim);
-  else if (sy > sm) lv_obj_scroll_to_y(obj, sm, anim);
+  if (!is_chat_msgs) {
+    if (sy < 0) lv_obj_scroll_to_y(obj, 0, anim);
+    else if (sy > sm) lv_obj_scroll_to_y(obj, sm, anim);
+    return;
+  }
+  // This SCROLL_END came out of another correction of the chat list: leave it alone (#958).
+  if (s_chat_scroll_correcting || (sy >= 0 && sy <= sm)) return;
+  ChatScrollCorrection correcting;
+  lv_obj_scroll_to_y(obj, sy < 0 ? 0 : sm, anim);
 }
 
 // ============================================================
@@ -13750,9 +13788,16 @@ static void chatDeleteApply() {
     }
   }
 
+  // Removing the chat that is open right now (from its in-chat title sheet)
+  // must also leave it; otherwise the panel stays up showing an emptied thread.
+  const bool was_open = (idx == g_lv.task->activeThreadIdx());
   if (!g_lv.task->removeThread(idx)) {
     g_lv.task->showAlert(TR("Couldn't delete"), 1200);
     return;
+  }
+  if (was_open) {
+    if (g_lv.dm.detail_open) closeChatPanel(&g_lv.dm);
+    if (g_lv.ch.detail_open) closeChatPanel(&g_lv.ch);
   }
   if (is_channel && channel_slot >= 0) {
     the_mesh.uiDeleteChannel(channel_slot);
@@ -16827,6 +16872,16 @@ static bool touchHasOtaUpdateSlot() {
   const esp_partition_t* run = esp_ota_get_running_partition();
   if (nxt == NULL || run == NULL) return false;
   if (nxt->size < run->size) return false;
+  // "Next" can be the RUNNING slot itself: with a single OTA app partition (a
+  // Launcher-class table: the Launcher in factory, our app in ota_0)
+  // esp_ota_get_next_update_partition() falls back to the first OTA slot, which
+  // is the one we run from. Equal sizes pass the check above, Update.begin()
+  // accepts it, and the first 64 KB erase hits the running image: IDF's
+  // dangerous-write guard abort()s at "Updating 0%" and the device reboots with
+  // the crash notice. Same for a table whose slots overlap. Refuse both.
+  if (nxt == run) return false;
+  if (nxt->address < run->address + run->size &&
+      run->address < nxt->address + nxt->size) return false;
 #if !defined(HAS_TANMATSU)
   // Second guard, from a beta_21 field coredump: on a mixed/legacy layout (a
   // Launcher-class table with a slot at 0x200000) the slot esp_ota calls "next"
@@ -19536,7 +19591,7 @@ static void sysInfoTextRest(char* buf, size_t cap) {
 
   p += snprintf(buf + p, cap - p, "Clock\n  source: %s (%s)\n",
                 rtc_clock.sourceName(), rtc_clock.timeIsCurrent() ? "current" : "degraded");
-#if defined(TLORA_PAGER) || defined(HAS_THINKNODE_M9)
+#if defined(TLORA_PAGER) || defined(HAS_THINKNODE_M9) || defined(LILYGO_TDECK)
   p += snprintf(buf + p, cap - p, "  %s: %s%s\n\n", hw_rtc.chipName(),
                 HardwareRtcClock::statusName(hw_rtc.status()),
                 hw_rtc.writeConfirmed() ? " (write verified)" : "");
@@ -20628,10 +20683,31 @@ static void uiRotationPickCb(lv_event_t* e) {
   }
 #endif
   setChoicePick(lv_obj_get_parent(lv_event_get_current_target(e)), i);
+#if defined(HAS_TDISPLAY_P4) && defined(ESP32)
+  // Choosing an orientation by hand means the user wants that one: auto-rotate
+  // would otherwise turn it straight back (#968).
+  if (touchPrefsGetAutoRotate() != 0) {
+    touchPrefsSetAutoRotate(0);
+    s_auto_rot_mode = 0;
+    rebootWithNotice(TR("Auto-rotate off. Restarting to apply it"));
+    return;
+  }
+#endif
   // Same as the theme and language switches: reboot on a timer so the notice is
   // actually painted first, rather than going dark under the user's finger.
   rebootWithNotice(TR("Rotating\xe2\x80\xa6 restarting to apply it"));
 }
+
+#if defined(HAS_TDISPLAY_P4) && defined(ESP32)
+static void autoRotatePickCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  const int i = setChoiceIndex(e);
+  if (i < 0 || i > 2) return;
+  touchPrefsSetAutoRotate((uint8_t)i);
+  s_auto_rot_mode = (int8_t)i;
+  setChoicePick(lv_obj_get_parent(lv_event_get_current_target(e)), i);
+}
+#endif
 #endif  // CAP_ROTATABLE
 
 // ---- Manual clock offset (Device modal): nudge local time +/- whole hours ----
@@ -21253,6 +21329,14 @@ static void buildDisplayPage() {
       const char* orient[] = { TR("Portrait"), TR("Portrait 180"), TR("Landscape"), TR("Landscape 180") };
       setChoiceRow(c, "Orientation", "Applies after a restart.", orient, 4, uiRotationPicked(), uiRotationPickCb);
     }
+#if defined(HAS_TDISPLAY_P4) && defined(ESP32)
+    if (p4ImuPresent()) {
+      const char* modes[] = { TR("Off"), TR("Flip only"), TR("Full") };
+      setChoiceRow(c, "Auto-rotate", "Turns the screen to match how you hold it. Flip only turns it upside "
+                   "down without a restart; Full also offers to restart between portrait and landscape.",
+                   modes, 3, touchPrefsGetAutoRotate(), autoRotatePickCb);
+    }
+#endif
 #endif
 #if !defined(HAS_THINKNODE_M9)
     {
@@ -34651,6 +34735,15 @@ static bool spectrumSweepChunk() {
     // If the retune itself fails, skip the bin's reads (keep its previous
     // value) rather than attributing the OLD frequency's RSSI to this bin.
     if (radio.setFrequency(f, true) != RADIOLIB_ERR_NONE) continue;   // retune (chip stays in standby on the new freq)
+#elif defined(USE_LR2021)
+    // LR2021: same skipCalibration reason as the LR1110 above (the 24 MHz wrap
+    // re-ran a front-end calibration every sweep). The mesh channel's own
+    // calibration covers the whole ±12 MHz span (the driver's recal trigger is
+    // 20 MHz). A timeout means the chip is holding BUSY: stop this chunk rather
+    // than paying the SPI timeout on every remaining bin (#965).
+    const int16_t fs = radio.setFrequency(f, true);
+    if (fs == RADIOLIB_ERR_SPI_CMD_TIMEOUT) break;
+    if (fs != RADIOLIB_ERR_NONE) continue;
 #else
     // Same skip-on-failure as the LR1110 branch: a rejected retune must not
     // attribute the old frequency's RSSI to this bin.
@@ -34664,6 +34757,10 @@ static bool spectrumSweepChunk() {
     // and a stray LoRa preamble mid-sweep would otherwise latch irq_read during
     // spectrum mode.
     radio.LR11x0::startReceive(RADIOLIB_LR11X0_RX_TIMEOUT_INF, 0, 0, 0);
+#elif defined(USE_LR2021)
+    // No IRQs routed while sweeping, as on the M9. The bin's previous standby
+    // (below) is what lets this startReceive succeed: from RX it fails with -706.
+    radio.LR2021::startReceive(RADIOLIB_LR2021_RX_TIMEOUT_INF, 0, 0, 0);
 #else
     radio.startReceive();                 // ARM RX — GET_RSSI_INST is only valid in RX
 #endif
@@ -34684,6 +34781,10 @@ static bool spectrumSweepChunk() {
       // "spectrum refreshes poorly on M9") and, worse, sampled the unsettled
       // post-arm default instead of live channel power, defeating the settle
       // above. We hold RX ourselves through the dwell: skipReceive=true.
+      int r = (int)radio.getRSSI(false, true);
+#elif defined(USE_LR2021)
+      // LR2021::getRSSI(false) re-arms RX and drops to standby around every
+      // read, like the LR11x0 above: hold RX ourselves through the dwell.
       int r = (int)radio.getRSSI(false, true);
 #else
       int r = (int)radio.getRSSI(false);  // instantaneous channel RSSI (dBm)
@@ -34711,6 +34812,8 @@ static bool spectrumSweepChunk() {
     // would silently select RC again. closeSpectrumPage's restore drops the
     // chip back to a true STDBY_RC before handing it to the mesh.
     radio.standby(0x01);
+#elif defined(USE_LR2021)
+    radio.standby(RADIOLIB_LR2021_STANDBY_XOSC);   // keep the TCXO running between bins
 #endif
     if (peak > -200) s_spec_rssi[i] = (int16_t)peak;   // every read discarded -> keep the old bin
   }
@@ -35060,6 +35163,10 @@ static void spectrumRestoreRadio() {
   // auto-recal then fires redundantly before this explicit one; harmless).
   radio.standby();
   if (p) radio.calibrateImageRejection(p->freq - 4.0f, p->freq + 4.0f);
+#elif defined(USE_LR2021)
+  // The LR2021 rejects config commands and startReceive from RX (-706); the
+  // sweep left it in XOSC standby, drop to the RC standby RadioLib's flow uses.
+  radio.standby();
 #endif
   if (p) {
     radio_driver.setParams(p->freq, p->bw, p->sf, p->cr);
@@ -49542,7 +49649,10 @@ static void msgInfoReplayCb(lv_event_t* e) {
 
 // The signature colour a node would carry as a chat bubble (same FNV-1a hue as
 // usernameBubbleColors), as 0xRRGGBB for an LVGL "#RRGGBB ..#" recolor token.
+// The Info popup's route list tints each repeater as chat bubbles tint senders, so it
+// goes plain in high contrast too, as they do (#962).
 static uint32_t nodeSigColorHex(const char* s) {
+  if (s_theme_high_contrast) return COLOR_TEXT;
   if (!s || !s[0]) return 0xFFFFFFu;
   lv_color_t bg, nc;
   usernameBubbleColors(s, &bg, &nc);
@@ -50217,6 +50327,13 @@ static void chatVirtRemap1To1Scroll(LvChatPanel* p) {
   }
   const lv_coord_t delta = lv_y - s_chat_virt.scroll_lv_anchor;
   if (delta == 0) return;
+  // The move came from a correction (the clamp, or our own scroll below, held back by
+  // LVGL's bounds), not from a finger: take the position as it is. Reading it as a 1:1
+  // finger delta and scrolling again is what nested without end in #958.
+  if (s_chat_scroll_correcting) {
+    chatVirtSyncScrollState(p, lv_y);
+    return;
+  }
   s_chat_virt.scroll_virt_top += static_cast<int32_t>(delta);
   const int32_t max_top = chatVirtMaxVirtTop(p);
   if (s_chat_virt.scroll_virt_top < 0) s_chat_virt.scroll_virt_top = 0;
@@ -50235,7 +50352,10 @@ static void chatVirtRemap1To1Scroll(LvChatPanel* p) {
   }
   const lv_coord_t corrected = chatVirtVirtToLv(s_chat_virt.scroll_virt_top);
   s_chat_virt.scroll_lv_anchor = corrected;
-  if (corrected != lv_y) lv_obj_scroll_to_y(p->msgs, corrected, LV_ANIM_OFF);
+  if (corrected != lv_y) {
+    ChatScrollCorrection correcting;
+    lv_obj_scroll_to_y(p->msgs, corrected, LV_ANIM_OFF);
+  }
 }
 
 static bool chatVirtNearStoreBottom(LvChatPanel* p, lv_coord_t scroll_y) {
@@ -52943,14 +53063,18 @@ static void chatVirtOnScrollEnd(LvChatPanel* p) {
   const lv_coord_t scroll_y = lv_obj_get_scroll_y(p->msgs);
   chatVirtLogTopAnchor("scroll_end", p, scroll_y);
 #endif
-  if (chatVirtCompressCoords() && s_chat_virt.scroll_virt_valid) {
+  // Not inside another correction of the list (#958): that one re-anchors when it ends.
+  if (chatVirtCompressCoords() && s_chat_virt.scroll_virt_valid && !s_chat_scroll_correcting) {
     const lv_coord_t y = lv_obj_get_scroll_y(p->msgs);
     if (y <= 0) s_chat_virt.scroll_virt_top = 0;
     else if (lv_obj_get_scroll_bottom(p->msgs) <= 0)
       s_chat_virt.scroll_virt_top = chatVirtMaxVirtTop(p);
     const lv_coord_t anchored = chatVirtVirtToLv(s_chat_virt.scroll_virt_top);
     s_chat_virt.scroll_lv_anchor = anchored;
-    if (anchored != y) lv_obj_scroll_to_y(p->msgs, anchored, LV_ANIM_OFF);
+    if (anchored != y) {
+      ChatScrollCorrection correcting;
+      lv_obj_scroll_to_y(p->msgs, anchored, LV_ANIM_OFF);
+    }
   }
   chatVirtSyncBubblePositions(p);
   chatVirtScheduleRender(p);
@@ -61278,6 +61402,289 @@ static void bleKbdUiTick() {
 }
 #endif  // CAP_EXT_KEYBOARD
 
+#if defined(HAS_TDISPLAY_P4) && defined(ESP32)
+// ---- Accelerometer auto-rotate (#968) ----
+// Polled at 5 Hz from the UI loop (no task: it only reads 6 bytes, and the
+// results drive LVGL directly). A half turn within the current aspect (portrait
+// <-> portrait 180, landscape <-> landscape 180) keeps the logical resolution,
+// so it is applied live: LVGL's software rotation, the touch map and the swipe
+// axes all follow s_lvgl_base_rot. Portrait <-> landscape needs the UI built at
+// the other resolution, so in "Full" mode it offers the Settings switch's
+// restart behind a short cancellable countdown. Live flips are not saved (no
+// flash wear for turning the device over); the saved orientation stays the base.
+//
+// Sensor -> panel axes. The mounting is not documented; these assume the part's
+// +X runs to the panel's right and +Y to its top in native portrait. Correct
+// them here after measuring on a unit (P4_IMU_DEBUG=1 logs the raw vector).
+#ifndef P4_IMU_SWAP_XY
+#define P4_IMU_SWAP_XY 0
+#endif
+#ifndef P4_IMU_FLIP_X
+#define P4_IMU_FLIP_X 0
+#endif
+#ifndef P4_IMU_FLIP_Y
+#define P4_IMU_FLIP_Y 0
+#endif
+#ifndef P4_IMU_DEBUG
+#define P4_IMU_DEBUG 0
+#endif
+
+static constexpr uint32_t kArPollMs        = 200;
+static constexpr uint32_t kArStartMs       = 5000;   // after boot, out of the bring-up rush
+static constexpr float    kArMotionG       = 0.25f;  // | |a| - 1 g | above this: moving, skip
+static constexpr float    kArFlatG         = 0.75f;  // |out-of-screen| above this: lying flat
+static constexpr float    kArAlpha         = 0.3f;   // low-pass
+static constexpr float    kArKeepDeg       = 60.0f;  // stay until this far from the current centre
+static constexpr float    kArAcceptDeg     = 30.0f;  // take a new one only this close to its centre
+static constexpr uint32_t kArFlipHoldMs    = 600;
+static constexpr uint32_t kArAspectHoldMs  = 1500;
+static constexpr uint32_t kArTouchQuietMs  = 1000;
+static constexpr uint32_t kArSnoozeHomeMs  = 2000;
+static constexpr int      kArPromptSecs    = 5;
+
+static lv_timer_t* s_ar_timer   = nullptr;
+static lv_obj_t*   s_ar_modal   = nullptr;   // the countdown dialog this owns
+static int         s_ar_left    = 0;
+static uint8_t     s_ar_target  = 0;
+static bool        s_ar_snoozed = false;     // aspect prompt cancelled: wait for the device to go back
+
+static uint8_t arMode() {
+  if (s_auto_rot_mode < 0) s_auto_rot_mode = (int8_t)touchPrefsGetAutoRotate();
+  return (uint8_t)s_auto_rot_mode;
+}
+
+static inline bool arLandscape(uint8_t rot) { return rot == LV_DISP_ROT_90 || rot == LV_DISP_ROT_270; }
+
+static void arToPanel(float sx, float sy, float sz, float* right, float* up, float* out) {
+#if P4_IMU_SWAP_XY
+  float r = sy, u = sx;
+#else
+  float r = sx, u = sy;
+#endif
+#if P4_IMU_FLIP_X
+  r = -r;
+#endif
+#if P4_IMU_FLIP_Y
+  u = -u;
+#endif
+  *right = r; *up = u; *out = sz;
+}
+
+// Which way is up, in degrees clockwise from panel-native portrait: 0 = upright
+// portrait, 90 = the panel's right edge on top, and so on. An accelerometer at
+// rest reads +1 g pointing UP, so the angle comes straight off (right, up).
+static float arTheta(float right, float up) {
+  float t = atan2f(right, up) * (180.0f / (float)M_PI);
+  return t < 0 ? t + 360.0f : t;
+}
+static float arAngDist(float a, float b) {
+  float d = fmodf(a - b + 540.0f, 360.0f) - 180.0f;
+  return d < 0 ? -d : d;
+}
+// The LVGL rotation that shows the UI upright when `up` is at sector*90 degrees.
+// ROT_90 puts the UI's top at the panel's left edge (lvglTouchRead's mapping),
+// so the panel's left edge pointing up (270 degrees) reads ROT_90.
+static uint8_t arRotForSector(int sector) {
+  static const uint8_t k[4] = { LV_DISP_ROT_NONE, LV_DISP_ROT_270, LV_DISP_ROT_180, LV_DISP_ROT_90 };
+  return k[sector & 3];
+}
+static float arCentreFor(uint8_t rot) {
+  switch (rot) {
+    case LV_DISP_ROT_270: return 90.0f;
+    case LV_DISP_ROT_180: return 180.0f;
+    case LV_DISP_ROT_90:  return 270.0f;
+    default:              return 0.0f;
+  }
+}
+
+static bool arTouchDown() {
+  for (lv_indev_t* i = lv_indev_get_next(nullptr); i; i = lv_indev_get_next(i)) {
+    if (lv_indev_get_type(i) == LV_INDEV_TYPE_POINTER && i->proc.state == LV_INDEV_STATE_PRESSED) return true;
+  }
+  return false;
+}
+
+// A half turn within the aspect: same logical resolution, so nothing is rebuilt.
+static void p4ApplyUiRotationLive(uint8_t rot) {
+  lv_disp_t* disp = lv_disp_get_default();
+  if (!disp) return;
+  for (lv_indev_t* i = lv_indev_get_next(nullptr); i; i = lv_indev_get_next(i)) {
+    if (lv_indev_get_type(i) == LV_INDEV_TYPE_POINTER) lv_indev_wait_release(i);
+  }
+  s_ui_rotation   = rot;
+  s_lvgl_base_rot = rot;   // lvglTouchRead maps by this, live
+  lv_disp_set_rotation(disp, static_cast<lv_disp_rot_t>(rot));
+  heltecV4CapTouchSetRotation(rot);
+  heltecV4CapTouchSetPointRotation(rot);
+  lv_obj_scroll_to(lv_scr_act(), 0, 0, LV_ANIM_OFF);
+  lv_obj_invalidate(lv_scr_act());
+  lv_obj_invalidate(lv_layer_top());
+  lv_obj_invalidate(lv_layer_sys());
+  printf("[AUTOROT] live turn to %u\n", (unsigned)rot);
+}
+
+static void arPromptStop() {
+  if (s_ar_timer) { lv_timer_del(s_ar_timer); s_ar_timer = nullptr; }
+  s_ar_modal = nullptr;
+}
+
+static void arPromptCancelOwn() {   // the device went back: take our dialog down, no snooze
+  if (s_ar_modal && s_confirm_modal == s_ar_modal) confirmDismiss();
+  arPromptStop();
+}
+
+static void arRotateNow() {
+  arPromptStop();
+  touchPrefsSetUiRotation(s_ar_target);
+  rebootWithNotice(TR("Rotating\xe2\x80\xa6 restarting to apply it"));
+}
+
+static void arPromptFormat(char* m, size_t n) {
+  snprintf(m, n, arLandscape(s_ar_target) ? TR("Turned to landscape.\nRestarting in %d s.")
+                                          : TR("Turned to portrait.\nRestarting in %d s."), s_ar_left);
+}
+
+static void arPromptTick(lv_timer_t*) {
+  // Cancel, the close badge or another dialog replaced ours: snooze until the
+  // device is back in its current aspect, so the question is not asked again
+  // on every poll while it is held the other way.
+  if (!s_ar_modal || s_confirm_modal != s_ar_modal) { arPromptStop(); s_ar_snoozed = true; return; }
+  if (--s_ar_left <= 0) {
+    confirmDismiss();
+    arRotateNow();
+    return;
+  }
+  char m[96];
+  arPromptFormat(m, sizeof m);
+  confirmSetMessage(m);
+}
+
+static void arPromptOffer(uint8_t target) {
+  s_ar_target = target;
+  s_ar_left   = kArPromptSecs;
+  char m[96];
+  arPromptFormat(m, sizeof m);
+  showConfirm(m, TR("Restart Now"), arRotateNow, false, true);
+  s_ar_modal = s_confirm_modal;
+  s_ar_timer = lv_timer_create(arPromptTick, 1000, nullptr);
+  if (!s_ar_timer) { confirmDismiss(); s_ar_modal = nullptr; }
+}
+
+static void p4AutoRotateTick(uint32_t now) {
+  static uint32_t s_next = 0;
+  static bool     s_have = false;
+  static float    s_r = 0, s_u = 0, s_o = 0;    // low-passed, panel frame
+  static uint8_t  s_fresh = 0;                  // samples since (re)start
+  static int      s_cand = -1;                  // candidate rotation, -1 none
+  static uint32_t s_cand_since = 0;
+  static uint32_t s_touch_at = 0;
+  static uint32_t s_home_since = 0;
+
+  if (now < kArStartMs || (int32_t)(now - s_next) < 0) return;
+  s_next = now + kArPollMs;
+  if (!p4ImuBegin()) return;   // probes once; no IMU = no-op from here on
+
+  if (s_ar_modal && s_confirm_modal != s_ar_modal) { arPromptStop(); s_ar_snoozed = true; }
+
+  const uint8_t mode = arMode();
+  bool suspend = mode == 0 || !g_lv.task || g_lv.task->isScreenOff() || g_lv.task->isManualLock() ||
+                 s_remote_mode ||
+                 // The chat keyboard owns rotation while it is up (its ROT key).
+                 (g_lv.keyboard && !lv_obj_has_flag(g_lv.keyboard, LV_OBJ_FLAG_HIDDEN));
+#if defined(HAS_TDISPLAY_P4_KEYBOARD)
+  // An attached keyboard decides the orientation (and has its own prompt).
+  suspend = suspend || p4KeyboardPresent() || s_p4kb_rot_timer != nullptr;
+#endif
+  if (suspend) {
+    if (s_ar_modal) arPromptCancelOwn();
+    p4ImuSleep(true);
+    s_have = false; s_fresh = 0; s_cand = -1; s_home_since = 0;
+    return;
+  }
+  if (arTouchDown()) s_touch_at = now;
+
+  float sx, sy, sz;
+  if (!p4ImuReadAccelG(&sx, &sy, &sz)) return;
+  float r, u, o;
+  arToPanel(sx, sy, sz, &r, &u, &o);
+#if P4_IMU_DEBUG
+  {
+    static uint32_t s_dbg = 0;
+    if (now - s_dbg >= 1000) {
+      s_dbg = now;
+      printf("[P4IMU] raw x=%+.2f y=%+.2f z=%+.2f  panel r=%+.2f u=%+.2f o=%+.2f\n",
+             (double)sx, (double)sy, (double)sz, (double)r, (double)u, (double)o);
+    }
+  }
+#endif
+  const float mag = sqrtf(r * r + u * u + o * o);
+  if (fabsf(mag - 1.0f) > kArMotionG) { s_cand = -1; return; }   // moving or shaken
+  if (!s_have) { s_r = r; s_u = u; s_o = o; s_have = true; }
+  else { s_r += kArAlpha * (r - s_r); s_u += kArAlpha * (u - s_u); s_o += kArAlpha * (o - s_o); }
+  if (s_fresh < 3) { ++s_fresh; return; }   // no stale pre-sleep pose
+  if (fabsf(s_o) > kArFlatG) { s_cand = -1; return; }   // face up / face down: hold
+
+  const float theta = arTheta(s_r, s_u);
+  const int sector = (int)lroundf(theta / 90.0f) & 3;
+  const float off = arAngDist(theta, sector * 90.0f);
+  const uint8_t near_rot = arRotForSector(sector);
+  const uint8_t cur = s_ui_rotation;
+  const bool same_aspect = arLandscape(near_rot) == arLandscape(cur);
+
+  // Snooze ends once the device has been back in the current aspect a while.
+  if (same_aspect && off <= kArAcceptDeg) {
+    if (s_ar_modal) arPromptCancelOwn();
+    if (!s_home_since) s_home_since = now;
+    else if (s_ar_snoozed && now - s_home_since >= kArSnoozeHomeMs) s_ar_snoozed = false;
+  } else {
+    s_home_since = 0;
+  }
+
+  if (arAngDist(theta, arCentreFor(cur)) <= kArKeepDeg || off > kArAcceptDeg || near_rot == cur) {
+    s_cand = -1;
+    return;
+  }
+  if (s_cand != (int)near_rot) { s_cand = near_rot; s_cand_since = now; return; }
+  if (now - s_cand_since < (same_aspect ? kArFlipHoldMs : kArAspectHoldMs)) return;
+  if (now - s_touch_at < kArTouchQuietMs) return;   // never under a finger
+
+  if (same_aspect) {
+    p4ApplyUiRotationLive(near_rot);
+    s_cand = -1;
+    return;
+  }
+  if (mode < 2 || s_ar_snoozed || s_ar_modal || s_confirm_modal) return;
+  arPromptOffer(near_rot);
+}
+
+// At boot with auto-rotate on, the saved orientation's other half turn is used
+// when the device is already held that way, so it does not come up upside down
+// and then flip. Called before the screens are built.
+static uint8_t p4AutoRotateBootPick(uint8_t saved) {
+  if (touchPrefsGetAutoRotate() == 0 || !p4ImuBegin()) return saved;
+  float ar = 0, au = 0, ao = 0;
+  int n = 0;
+  for (int i = 0; i < 10 && n < 3; ++i) {
+    delay(25);
+    float sx, sy, sz, r, u, o;
+    if (!p4ImuReadAccelG(&sx, &sy, &sz)) continue;
+    arToPanel(sx, sy, sz, &r, &u, &o);
+    const float mag = sqrtf(r * r + u * u + o * o);
+    if (fabsf(mag - 1.0f) > kArMotionG) continue;
+    ar += r; au += u; ao += o; ++n;
+  }
+  p4ImuSleep(true);
+  if (n < 3) return saved;
+  ar /= n; au /= n; ao /= n;
+  if (fabsf(ao) > kArFlatG) return saved;
+  const float theta = arTheta(ar, au);
+  const int sector = (int)lroundf(theta / 90.0f) & 3;
+  if (arAngDist(theta, sector * 90.0f) > kArAcceptDeg) return saved;
+  const uint8_t rot = arRotForSector(sector);
+  return rot == (uint8_t)(saved ^ 2) ? rot : saved;
+}
+#endif  // HAS_TDISPLAY_P4 && ESP32
+
 #if defined(ATTAKY_MESH_SERIES)
 // ---- Attaky front D-pad -> focus navigation ---------------------------------
 // The five nav buttons on the @0x59 expander (P00 down, P01 left, P02 select,
@@ -61770,6 +62177,7 @@ static void closeControlCenter() {
   s_cc_env_label = nullptr;
 #endif
   s_cc_sys_label = nullptr;
+  s_cc_scrolls = false;
 }
 // Build the control-center system-info line (CPU · RAM% · PSRAM% · IP/no-IP).
 // Shared by openControlCenter (initial paint) and the live refresh tick so the
@@ -62320,6 +62728,10 @@ static void ccAntennaCb(lv_event_t* e) {
 }
 #endif
 
+// The smallest control-panel tile (#964): the fit-all-across row wraps rather than
+// go narrower, and a panel short of height shrinks its tiles no further than this
+// before it scrolls instead. An icon-only square, still a fingertip wide.
+#define CC_MIN_TILE 28
 // The battery saver's chip: boards with a battery, and whose panel was laid out for a
 // tenth chip (the Tanmatsu, T-Display P4 and M9 grids are fixed; those keep it in
 // Settings > Battery).
@@ -62514,6 +62926,21 @@ static void ccToggle(lv_obj_t* parent, const char* sym, const char* label,
   navSetTip(b, ccTipTitle(m9_nav_slot, label), ccTipHint(m9_nav_slot), ccTipKeyHint(long_cat >= 0),
             long_cat >= 0 /* ccTileHoldCb shows the card itself */);
 }
+
+// A tile from ccToggle() made shorter after the fact (the control panel fit, #964): the
+// cell to `h`, its square to fit. The icon and caption are aligned to the square, so
+// they follow it.
+#if !defined(HAS_THINKNODE_M9) && !defined(TLORA_PAGER)
+static void ccShrinkTile(lv_obj_t* cell, int h) {
+  if (!cell) return;
+  lv_obj_set_height(cell, h);
+  lv_obj_t* b = lv_obj_get_child(cell, 0);
+  if (!b) return;
+  const int d = LV_MIN((int)lv_obj_get_style_width(b, LV_PART_MAIN), h);
+  lv_obj_set_size(b, d, d);
+  lv_obj_set_style_radius(b, d * 28 / 100, LV_PART_MAIN);
+}
+#endif
 
 // ---- Display backlight brightness (PWM on PIN_TFT_LEDA_CTL, active-high) ----
 // Both touch boards expose PIN_TFT_LEDA_CTL (T-Deck + Heltec V4 TFT), so the
@@ -62786,6 +63213,12 @@ static void openControlCenter() {
 #if defined(TLORA_PAGER) || defined(HAS_THINKNODE_M9)
   const bool cc_fresh = (s_cc_root == nullptr);   // not a rebuild after a chip was toggled
 #endif
+#if !defined(HAS_THINKNODE_M9) && !defined(TLORA_PAGER)
+  // A panel taller than the screen scrolls (see the fit below). A tile toggled down
+  // there rebuilds the panel, which must not jump back to the top under the finger.
+  const lv_coord_t cc_keep_scroll = (s_cc_root && lv_obj_get_child_cnt(s_cc_root) > 0)
+                                  ? lv_obj_get_scroll_y(lv_obj_get_child(s_cc_root, 0)) : 0;
+#endif
   closeControlCenter();
   const lv_coord_t sw = lv_disp_get_hor_res(nullptr);
   const lv_coord_t sh = lv_disp_get_ver_res(nullptr);
@@ -62824,15 +63257,15 @@ static void openControlCenter() {
   lv_obj_t* card = lv_obj_create(s_cc_root);
   lv_obj_remove_style_all(card);
 #if defined(HAS_TANMATSU)
-  const int card_h = 384;   // bigger: header + 3 roomier sliders + toggle grid + sysinfo
+  int card_h = 384;   // bigger: header + 3 roomier sliders + toggle grid + sysinfo
 #elif defined(HAS_THINKNODE_M9)
   // The panel may report a 240px portrait viewport even though the physical
   // display is mounted above the keyboard. Eight chips need three rows there;
   // use the available height instead of clipping the last row in the old
   // T-Deck-sized 200px card. Landscape still needs only two rows.
-  const int card_h = portrait ? (sh - STATUSBAR_H - 10) : 210;
+  int card_h = portrait ? (sh - STATUSBAR_H - 10) : 210;
 #elif defined(HAS_TDECK_GT911)
-  const int card_h = 200;   // sysinfo + thin brightness slider + 2-row toggle grid (fits 240−22 screen)
+  int card_h = 200;   // sysinfo + thin brightness slider + 2-row toggle grid (fits 240−22 screen)
 #elif defined(TLORA_PAGER)
   // 222-px-tall screen: the shared V4/T-Deck-landscape 212px card below is
   // tuned for a 240px-tall screen (212 + the card's own 4px y-offset = 216,
@@ -62840,19 +63273,25 @@ static void openControlCenter() {
   // same card overflows the 200px root by 16px, pushing the toggle row/sysinfo
   // text off the bottom of the physical display. Size from the actual
   // available height instead of the shared constant, with a small margin.
-  const int card_h = sh - STATUSBAR_H - 4 - 6;
+  int card_h = sh - STATUSBAR_H - 4 - 6;
 #elif defined(HAS_TDISPLAY_P4)
   // Tall panel (1232 px): the shared V4 236px card is far too short here. The P4's
   // GPS line sits lower (it clears two 30px sliders, so gps_y ~124 vs the V4's ~70),
   // and the bottom-anchored 2-row chip grid then climbs up over the GPS text ("the
   // acquiring text is under the buttons"). Make the dropdown taller so GPS + chips +
   // sysinfo each get their own band — the chip-row math below derives off card_h.
-  const int card_h = 320;
+  // Landscape (616x284 logical) has nowhere near 320 px: there it starts at the
+  // shared landscape height and the fit below grows it to what the content needs (#964).
+  int card_h = portrait ? 320 : 212;
 #else
   // Portrait has headroom on the 320-tall screen; make the card taller so the
   // brightness slider + toggles + sysinfo all get their own rows.
-  const int card_h = portrait ? 236 : 212;
+  int card_h = portrait ? 236 : 212;
 #endif
+  // Never taller than the screen below the status bar (4 px down, 2 px clear of the
+  // bottom). Content that needs more scrolls instead (see the fit at the end).
+  const int cc_avail_h = (int)(sh - STATUSBAR_H) - 4 - 2;
+  if (card_h > cc_avail_h) card_h = cc_avail_h;
   lv_obj_set_size(card, card_w, card_h);
   lv_obj_align(card, LV_ALIGN_TOP_MID, 0, 4);
   lv_obj_set_style_bg_color(card, lv_color_hex(COLOR_PANEL), LV_PART_MAIN);
@@ -63160,7 +63599,8 @@ static void openControlCenter() {
 #endif
 #if !defined(HAS_THINKNODE_M9) && !defined(TLORA_PAGER)
   // Bottom-anchored but lifted clear of the 1-line sysinfo (~16 px) plus a gap.
-  lv_obj_align(row, LV_ALIGN_BOTTOM_MID, 0, -20);
+  int cc_row_bot = 20;   // the row's lift off the card bottom (the fit below reads it)
+  lv_obj_align(row, LV_ALIGN_BOTTOM_MID, 0, -cc_row_bot);
 #endif
 #if defined(TLORA_PAGER) || defined(HAS_TDECK_GT911)
   // Cells exactly a fifth of the row: packed from the left, a short last row keeps the
@@ -63230,9 +63670,17 @@ static void openControlCenter() {
     if (th < 24) th = 24;                                     // icon-only squares: still a fingertip
     lv_obj_set_style_pad_row(row, 8, LV_PART_MAIN);
     lv_obj_set_height(row, th * 2 + 8);
-    lv_obj_align(row, LV_ALIGN_BOTTOM_MID, 0, -sys_gap);      // re-anchor after the resize
+    cc_row_bot = sys_gap;
+    lv_obj_align(row, LV_ALIGN_BOTTOM_MID, 0, -cc_row_bot);   // re-anchor after the resize
   } else {
     tw = (card_w - 20 - 5 * (chip_count - 1)) / chip_count;   // single row, fit all across
+    if (tw < CC_MIN_TILE) {
+      // Too many to fit across at a usable size: wrap onto more rows of cells at least
+      // CC_MIN_TILE wide. The fit below makes the row and the card tall enough (#964).
+      const int per_row = LV_MAX(1, (card_w - 20 + 5) / (CC_MIN_TILE + 5));
+      tw = (card_w - 20 - 5 * (per_row - 1)) / per_row;
+      lv_obj_set_style_pad_row(row, 6, LV_PART_MAIN);
+    }
     if (tw > 76) tw = 76;
   }
 #endif
@@ -63304,6 +63752,55 @@ static void openControlCenter() {
            -1, nullptr, CC_NAV_SCREENSHOT);
 #endif
   // (Power is the round icon in the card's top-right corner, not a grid chip.)
+
+#if !defined(HAS_THINKNODE_M9) && !defined(TLORA_PAGER)
+  // ---- Fit (#964). The layouts above are tuned per board for the tiles they expect,
+  //      with a fixed card height. When the tiles that actually got added need more
+  //      rows than the row was given, or the text above them reaches down into them
+  //      (a short landscape screen, a large Text size), grow the row and the card.
+  //      Where the card would then pass the bottom of the screen, the tiles get
+  //      shorter, down to CC_MIN_TILE; below that the card scrolls, with the tiles
+  //      and the system line laid out from the top instead of the bottom. Where
+  //      everything already fits, nothing here changes anything.
+  //      Computed from the values set above: nothing is laid out yet.
+  {
+    const int n  = (int)lv_obj_get_child_cnt(row);
+    const int pc = lv_obj_get_style_pad_column(row, LV_PART_MAIN);
+    int       pr = lv_obj_get_style_pad_row(row, LV_PART_MAIN);
+    const int per_row = LV_MAX(1, (card_w - 20 + pc) / (tw + pc));
+    const int rows = (n + per_row - 1) / per_row;
+    if (rows > 1 && pr == 0) { pr = 6; lv_obj_set_style_pad_row(row, pr, LV_PART_MAIN); }
+    const int set_row_h = lv_obj_get_style_height(row, LV_PART_MAIN);
+    int row_h = LV_MAX(set_row_h, rows * th + (rows - 1) * pr);
+    // pad 10 + the text + a 4 px gap + the tiles + the row's lift (the system line) + pad 10
+    const int around = 20 + cc_text_bot + 4 + cc_row_bot;
+    if (rows > 0 && around + row_h > cc_avail_h) {
+      const int th_fit = (cc_avail_h - around - (rows - 1) * pr) / rows;
+      if (th_fit >= CC_MIN_TILE && th_fit < th) {
+        for (int i = 0; i < n; i++) ccShrinkTile(lv_obj_get_child(row, i), th_fit);
+        row_h = rows * th_fit + (rows - 1) * pr;
+      }
+    }
+    if (row_h != set_row_h) lv_obj_set_height(row, row_h);
+    const int need_card_h = around + row_h;
+    if (need_card_h > card_h) {
+      card_h = LV_MIN(need_card_h, cc_avail_h);
+      lv_obj_set_height(card, card_h);
+    }
+    if (need_card_h > card_h) {
+      const int row_y = cc_text_bot + 4;
+      lv_obj_align(row, LV_ALIGN_TOP_MID, 0, row_y);
+      if (s_cc_sys_label)
+        lv_obj_align(s_cc_sys_label, LV_ALIGN_TOP_MID, 0, row_y + row_h + cc_row_bot - cc_lh12);
+      lv_obj_clear_flag(card, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+      lv_obj_add_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+      lv_obj_set_scroll_dir(card, LV_DIR_VER);
+      lv_obj_set_scrollbar_mode(card, LV_SCROLLBAR_MODE_AUTO);
+      s_cc_scrolls = true;
+      if (cc_keep_scroll > 0) lv_obj_scroll_to_y(card, cc_keep_scroll, LV_ANIM_OFF);
+    }
+  }
+#endif
 }
 
 #if CAP_LUA_APPS
@@ -84984,6 +85481,9 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
     if (s_remote_mode) s_ui_rotation = s_remote_landscape ? LV_DISP_ROT_270 : LV_DISP_ROT_NONE;
 #endif
 #endif
+#if defined(HAS_TDISPLAY_P4) && defined(ESP32)
+    if (!s_remote_mode) s_ui_rotation = p4AutoRotateBootPick(s_ui_rotation);
+#endif
 #if defined(HAS_CROWPANEL_P4_101)
     // UI landscape (ROT_270) is the panel's own 0, so no software turn for the default.
     // Remote mode keeps the panel unturned, as it always ran (#701).
@@ -89775,6 +90275,9 @@ void UITask::loop() {
     static bool s_con_input_up = false;
     if (!s_con_input_up) {
       if (heltecV4CapTouchBegin()) {
+#if defined(LILYGO_TDECK)
+        tdeckRtcLateProbe();   // the bus works now: retry a DS3231 the boot probe missed (#378)
+#endif
 #if !defined(HAS_CROWPANEL_35)
         heltecV4CapTouchStartBackgroundPoll(8);
 #endif
@@ -90761,6 +91264,9 @@ void UITask::loop() {
     }
     if (g_lv.touch_inited) {
       pushDiagLine("touch init ok");
+    #if defined(LILYGO_TDECK)
+      tdeckRtcLateProbe();   // the bus works now: retry a DS3231 the boot probe missed (#378)
+    #endif
     #if defined(HAS_WIO_TRACKER_L2) || defined(HAS_CROWPANEL_35)
       // GT911 (LovyanGFX) and the TCA9535/ADS1115 (Wire) share I2C0 on
       // Wio's GPIO47/48; the CrowPanel 3.5's GT911 shares I2C0 on GPIO15/16.
@@ -91296,6 +91802,9 @@ void UITask::loop() {
 #endif
 #if CAP_EXT_KEYBOARD
   bleKbdUiTick();   // external Bluetooth/CardKB/P4 clip-on keyboards: update presence and route keys
+#endif
+#if defined(HAS_TDISPLAY_P4) && defined(ESP32)
+  p4AutoRotateTick(now);
 #endif
 #if defined(ATTAKY_MESH_SERIES)
   // POWER_BTN (AW9523 @0x59 P07) toggles the panel. Polled before the screen-off
