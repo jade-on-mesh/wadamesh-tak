@@ -78,7 +78,9 @@ jobs:
           # commit rather than make a second one with the same content, which
           # would merge in again and repeat the same conflicts.
           if [ "$(git rev-parse "$mirror^{tree}")" != "$up_tree" ]; then
-            have=$(git log --format='%H %T' HEAD | awk -v t="$up_tree" '$2 == t { print $1; exit }')
+            # Read to the end: an awk that exits early closes the pipe, git log
+            # dies of SIGPIPE, and pipefail fails the step (exit 141).
+            have=$(git log --format='%H %T' HEAD | awk -v t="$up_tree" '!found && $2 == t { print $1; found = 1 }')
             if [ -n "$have" ] && git merge-base --is-ancestor "$mirror" "$have"; then
               mirror=$have
               git push -q origin "$mirror:refs/heads/upstream-mirror" || true
