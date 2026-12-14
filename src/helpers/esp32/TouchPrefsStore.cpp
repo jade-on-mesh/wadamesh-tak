@@ -2861,6 +2861,8 @@ void touchPrefsSetPublicMedia(bool on) { if (!s_begun) touchPrefsBegin(); prefsP
 // turned off.
 bool touchPrefsGetFastMediaMesh() { if (!s_begun) touchPrefsBegin(); return s_prefs.getUChar("mm_fast", 1) != 0; }
 void touchPrefsSetFastMediaMesh(bool on) { if (!s_begun) touchPrefsBegin(); prefsPutUChar("mm_fast", on ? 1 : 0); }
+bool touchPrefsGetEvenFasterMediaMesh() { if (!s_begun) touchPrefsBegin(); return s_prefs.getUChar("mm_even", 0) != 0; }
+void touchPrefsSetEvenFasterMediaMesh(bool on) { if (!s_begun) touchPrefsBegin(); prefsPutUChar("mm_even", on ? 1 : 0); }
 // Send queue (voice first, listen before talk on radio2) and error correction
 // (parity and repair packets). On unless turned off.
 bool touchPrefsGetMediaQueue() { if (!s_begun) touchPrefsBegin(); return s_prefs.getUChar("mm_queue", 1) != 0; }

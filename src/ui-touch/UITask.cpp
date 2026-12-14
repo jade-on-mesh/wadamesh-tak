@@ -21176,6 +21176,13 @@ static void fastMediaMeshToggleCb(lv_event_t* e) {
   touchPrefsSetFastMediaMesh(on);
   VoxPhotos::setFast(on);
 }
+// Even faster MediaMesh (with Fast MediaMesh): shorter waits, a quarter of
+// repair packets up front, more asks (VoxFetch.h, VoxFountain.h).
+static void evenFasterMediaMeshToggleCb(lv_event_t* e) {
+  const bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+  touchPrefsSetEvenFasterMediaMesh(on);
+  VoxPhotos::setEven(on);
+}
 // Adaptive spacing (with Fast MediaMesh): answers' packet spacing learns while
 // the farthest listeners lose almost none (FloodPace.h).
 static void adaptiveSpacingToggleCb(lv_event_t* e) {
@@ -21207,6 +21214,11 @@ static void buildFastMediaMeshCard() {
                "Repair packets that mend every listener's gaps at once, and closer packet spacing through "
                "repeaters. Switch off to go back to the way transfers worked before.",
                VoxPhotos::fast(), fastMediaMeshToggleCb);
+  setSwitchRow(c, "Even faster MediaMesh",
+               "Asks again sooner for missing pieces, with waits sized for the route, sends more repair packets up "
+               "front and keeps asking longer before giving up. Voice messages carry enough repair packets that far "
+               "listeners rarely need to ask. Needs Fast MediaMesh.",
+               VoxPhotos::even(), evenFasterMediaMeshToggleCb);
   setSwitchRow(c, "Adaptive spacing",
                "Packets learn to go closer together while the farthest listeners lose almost none, and back off "
                "as soon as they lose more. Needs Fast MediaMesh. Switch off for the spacing as it was.",
@@ -99442,6 +99454,7 @@ void UITask::loop() {
       if (in_ok) {
         VoxPhotos::setStore(in);
         VoxPhotos::setFast(touchPrefsGetFastMediaMesh());   // Fast MediaMesh
+        VoxPhotos::setEven(touchPrefsGetEvenFasterMediaMesh());   // Even faster MediaMesh
         VoxPhotos::setAdaptive(touchPrefsGetAdaptiveSpacing());   // and its adaptive spacing
         VoxPhotos::setQueue(touchPrefsGetMediaQueue());           // send queue
         VoxPhotos::setFec(touchPrefsGetMediaFec());               // error correction

@@ -80,6 +80,12 @@ int main() {
   assert(VoxFountain::owed(4, 0, 0, 0) == 6);
   assert(VoxFountain::passShare(226, 0) == VoxFountain::firstPass(226));
   assert(VoxFountain::passShare(226, 20) == 65);
+  // Even faster MediaMesh: a quarter up front, as the app's (vox_fountain_test.dart).
+  assert(VoxFountain::firstPass(217, true) == 56);
+  assert(VoxFountain::firstPass(1, true) == 0);
+  assert(VoxFountain::passShare(226, 0, true) == 58);
+  assert(VoxFountain::passShare(226, 20, true) == VoxFountain::passShare(226, 20));
+  assert(VoxFountain::owed(0, 221, 0, 0, true) == VoxFountain::firstPass(221, true));
   assert(VoxFountain::neededAt(50, 20) == VoxFountain::needed(63));
   assert(VoxFountain::passShare(100, 90) == VoxFountain::passShare(100, 40));
   // The same transfer: parity, repair packets, other SuperMax parts.

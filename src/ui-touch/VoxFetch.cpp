@@ -240,19 +240,23 @@ uint32_t VoxFetch::waitFor(Session& s) {
   const int h = hops(s);
   // Once packets flow the stream is live: silence for a few packet gaps means
   // its tail was lost, not that the request is still on its way.
-  if (s.st == kReceiving) return stallWait(burstGap(s));
+  if (s.st == kReceiving) return stallWait(burstGap(s), evenOn());
   // voxAnswerWaitMs: on MediaMesh's fast packets (under 400 ms) a channel
   // request is the request and the answer (2 trips), and the margin 2.5 s plus
   // the sender's longest wait for the request's flood to clear, not 8 s.
+  // Even faster MediaMesh (fast packets only): 400 ms a hop beyond the two
+  // airtimes rather than 700, and a 1.5 s margin rather than 2.5 s.
   const uint32_t air = io_.packetAirMs();
-  const uint32_t hop_ms = air * 2 + 700;
   const bool fast = air < 400;
+  const bool tight = fast && evenOn();
+  const uint32_t hop_ms = air * 2 + (tight ? 400 : 700);
   // In range: the answer is a packet away (a holder waits up to 3 s).
-  if (s.last == kZeroHop) return 2 * hop_ms + (fast ? 3500 : 6000);
+  if (s.last == kZeroHop) return 2 * hop_ms + (fast ? (tight ? 2500 : 3500) : 6000);
   uint32_t trips = s.last == kDm ? 5 : s.last == kChannel ? 3 : 2;
   if (!fast) return trips * (uint32_t)(h + 1) * hop_ms + 8000;
   if (s.last == kChannel && trips > 2) trips = 2;
-  return trips * (uint32_t)(h + 1) * hop_ms + 2500 + (s.last == kChannel ? floodpace::settleMaxMs(air, h) : 0);
+  return trips * (uint32_t)(h + 1) * hop_ms + (tight ? 1500 : 2500) +
+         (s.last == kChannel ? floodpace::settleMaxMs(air, h) : 0);
 }
 
 void VoxFetch::arm(Session& s, uint32_t ms) {
@@ -426,13 +430,13 @@ void VoxFetch::attempt(Session& s) {
 
   if (!sent) {
     if (m != kChannel && m != kZeroHop) s.direct_failures++;
-    if (s.attempts < attemptBudget(s.total)) attempt(s);
+    if (s.attempts < attemptBudget(s.total, evenOn())) attempt(s);
     else fail(s, "couldn't send the request. Tap to retry.");
     return;
   }
   if (s.st != kReceiving) s.st = kRequesting;
   s.note = nullptr;
-  arm(s, stallBackoff(waitFor(s), s.stalls) +
+  arm(s, stallBackoff(waitFor(s), s.stalls, evenOn()) +
              (s.air_busy_at_ask && s.st != kReceiving ? kHolderAirWaitMaxMs : 0));
   io_.changed(s.sid);
 }
@@ -480,7 +484,7 @@ void VoxFetch::onTimeout(Session& s) {
     uint32_t quiet = airQuietMs(zeroHopGap());
     if (quiet < 4000) quiet = 4000;
     if (burstGap(s) * 3 > quiet) quiet = burstGap(s) * 3;
-    const uint32_t hold = busyAirHoldMs(now - transfer_heard, now - s.asked_ms, quiet);
+    const uint32_t hold = busyAirHoldMs(now - transfer_heard, now - s.asked_ms, quiet, evenOn());
     if (hold) {
       if (!s.busy_logged) {
         s.busy_logged = true;
@@ -492,7 +496,7 @@ void VoxFetch::onTimeout(Session& s) {
     }
   }
   const int got = s.storage ? s.asm_.received() : 0;
-  const int stall_budget = stallBudget(got, s.total);
+  const int stall_budget = stallBudget(got, s.total, evenOn());
   if (s.asked_ms) {
     if (s.answered && s.rx_gaps)
       logf("[VOX] fetch %08lx: timeout, %d/%d, asked %lu ms ago, packets ~%lu ms apart", (unsigned long)s.sid,
@@ -518,7 +522,7 @@ void VoxFetch::onTimeout(Session& s) {
     if (s.stalls == 4) s.sent_dm = false;
   }
   const bool channel_left = s.channel >= 0 && !s.tried_channel;
-  if ((s.stalls < stall_budget || channel_left) && s.attempts < attemptBudget(s.total)) {
+  if ((s.stalls < stall_budget || channel_left) && s.attempts < attemptBudget(s.total, evenOn())) {
     attempt(s);
     return;
   }
@@ -708,7 +712,7 @@ void VoxFetch::afterPacket(Session& s, int index, int left) {
       // A marked packet: `left` more of the answer to come. None: it's over and
       // the gaps are final. Else the rest should take that many gaps.
       const uint32_t gap = s.rx_gaps ? s.rx_gap_ms : burstGap(s);
-      arm(s, markedStallWait(left, gap));
+      arm(s, markedStallWait(left, gap, evenOn()));
       if (left == 0)
         logf("[VOX] fetch %08lx: answer over (marked), %d missing", (unsigned long)s.sid,
              s.asm_.total() - s.asm_.received());
@@ -724,7 +728,7 @@ void VoxFetch::afterPacket(Session& s, int index, int left) {
     // spread out). Elsewhere (a DM thumbnail) only the bubble changes then.
     const uint32_t air = airMs(s);
     const uint32_t gap = s.relayed ? packetGap(true, 0, air) : zeroHopGap(air);
-    arm(s, stallWait(gap) + io_.random32() % 1500);
+    arm(s, stallWait(gap, evenOn()) + io_.random32() % 1500);
   }
   io_.changed(s.sid);
 }

@@ -102,6 +102,12 @@ class VoxServe {
   // lack, and pace flooded answers by FloodPace's fast gap.
   void setFast(bool on) { fast_ = on; }
   bool fast() const { return fast_; }
+  // Even faster MediaMesh (with Fast MediaMesh): a quarter of repair packets
+  // up front rather than a tenth, and a voice clip's repair packets sized for
+  // the most loss they ever are (a few packets, so cheap), so far listeners
+  // finish without asking. As the app's `even`.
+  void setEven(bool on) { even_ = on; }
+  bool even() const { return even_; }
   // Adaptive spacing (with Fast MediaMesh): flooded answers' spacing learns
   // per distance (FloodPace.h Pace::adaptive). Off: the spacing of the
   // mediamesh-gold-2026-11-18 branch.
@@ -231,6 +237,7 @@ class VoxServe {
   static bool thumbAsk(const VoxWire::FetchRequest& r);
 
   bool fast_ = false;   // VoxPhotos::setFast turns it on from the setting
+  bool even_ = false;   // VoxPhotos::setEven: Even faster MediaMesh
   bool adaptive_ = false;   // VoxPhotos::setAdaptive, likewise
   bool queue_ = true;   // VoxPhotos::setQueue, likewise
   bool fec_ = true;     // VoxPhotos::setFec, likewise

@@ -570,6 +570,21 @@ int main() {
     assert(VoxFetch::stallBackoff(10000, 5) == 45000);   // then half again each time
     assert(VoxFetch::stallBackoff(10000, 9) == 227812);  // as the app's voxStallBackoff
     assert(VoxFetch::stallBackoff(10000, 12) == VoxFetch::kStallBackoffCapMs);
+    // Even faster MediaMesh: as the app's `even` (vox_timing_test.dart).
+    assert(VoxFetch::stallWait(800, true) == 2300);
+    assert(VoxFetch::attemptBudget(17, true) == 22);
+    assert(VoxFetch::attemptBudget(234, true) == 73);
+    assert(VoxFetch::stallBudget(0, 234, true) == VoxFetch::kMaxStalls + 2);
+    assert(VoxFetch::stallBudget(120, 234, true) == 7);
+    assert(VoxFetch::stallBudget(233, 234, true) == 10);
+    assert(VoxFetch::stallBackoff(10000, 0, true) == 10000);
+    assert(VoxFetch::stallBackoff(10000, 1, true) == 12500);
+    assert(VoxFetch::stallBackoff(10000, 4, true) == 20000);
+    assert(VoxFetch::stallBackoff(10000, 5, true) == 25000);
+    assert(VoxFetch::stallBackoff(10000, 9, true) == VoxFetch::kStallBackoffEvenCapMs);
+    assert(VoxFetch::markedStallWait(100, 2100, true) == VoxFetch::stallWait(2100, true));
+    assert(VoxFetch::busyAirHoldMs(0, 61000, 4000, true) == 0);
+    assert(VoxFetch::busyAirHoldMs(0, 61000, 4000) == 4000);
   }
 
   // 15. A requested transfer whose last packet is lost: the stall is noticed

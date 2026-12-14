@@ -465,7 +465,12 @@ int VoxServe::repairsDue(const Job& j) const {
       if ((n.sent[i >> 3] & bit) || (j.pend[i >> 3] & bit)) covered++;
       else uncovered++;
     }
-    const int d = VoxFountain::owed(uncovered, covered, j.repairs_sent - n.repairs_at, n.loss_pct);
+    // Even faster MediaMesh: a voice clip's repairs sized for as much loss
+    // as they ever are.
+    const bool even = fast_ && even_;
+    const bool voice = j.mode != VoxWire::kImageModeId;
+    const int loss = even && voice ? VoxFountain::kMaxLossPct : n.loss_pct;
+    const int d = VoxFountain::owed(uncovered, covered, j.repairs_sent - n.repairs_at, loss, even);
     if (d > due) due = d;
   }
   return due;

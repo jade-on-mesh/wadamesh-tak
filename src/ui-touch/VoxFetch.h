@@ -71,6 +71,12 @@ class VoxFetch {
   // repair packets (VoxFountain.h). Repair packets heard are used either way.
   void setFast(bool on) { fast_ = on; }
   bool fast() const { return fast_; }
+  // Even faster MediaMesh (with Fast MediaMesh): shorter waits before asking
+  // again, sized for the route, shorter backoff and more asks before giving
+  // up. As the app's `even` (lib/vox/vox_timing.dart).
+  void setEven(bool on) { even_ = on; }
+  bool even() const { return even_; }
+  bool evenOn() const { return fast_ && even_; }
   // Error correction off: requests don't ask for repair packets (VoxServe::setFec).
   void setFec(bool on) { fec_ = on; }
   bool fec() const { return fec_; }
@@ -94,26 +100,38 @@ class VoxFetch {
 
   // Requests one transfer may make: a photo of hundreds of packets over many
   // hops loses some on most passes, so its budget grows with its size.
-  static int attemptBudget(int total) {
-    const int b = 10 + total / 6;
-    return b > kMaxAttempts ? b : kMaxAttempts;
+  // Even faster MediaMesh: half as many again. As voxAttemptBudget.
+  static int attemptBudget(int total, bool even = false) {
+    int b = 10 + total / 6;
+    if (b < kMaxAttempts) b = kMaxAttempts;
+    return even ? b * 3 / 2 : b;
   }
   // Requests in a row that may bring nothing before giving up. Far fewer
   // than all the packets missing means the sender is there and the link
   // works: keep at it rather than stop a packet or two short.
-  static int stallBudget(int received, int total) {
-    if (received <= 0 || total <= 0) return kMaxStalls;
-    if (received * 10 >= total * 9 || total - received <= 4) return 8;
-    if (received * 2 >= total) return 5;
-    return kMaxStalls;
+  // Even faster MediaMesh: two more each. As voxStallBudget.
+  static int stallBudget(int received, int total, bool even = false) {
+    const int more = even ? 2 : 0;
+    if (received <= 0 || total <= 0) return kMaxStalls + more;
+    if (received * 10 >= total * 9 || total - received <= 4) return 8 + more;
+    if (received * 2 >= total) return 5 + more;
+    return kMaxStalls + more;
   }
   // Each request in a row that brought nothing waits longer for the next
   // answer: up to 3x over the first four (a long or busy route is slow, not
   // gone), then half as long again each time, at most 4 minutes. As the app's
   // voxStallBackoff.
   static constexpr uint32_t kStallBackoffCapMs = 240000;
-  static uint32_t stallBackoff(uint32_t wait, int stalls) {
+  // Even faster MediaMesh: up to 2x over the first four, then a quarter
+  // longer each time, at most 1 minute.
+  static constexpr uint32_t kStallBackoffEvenCapMs = 60000;
+  static uint32_t stallBackoff(uint32_t wait, int stalls, bool even = false) {
     const int k = stalls < 4 ? stalls : 4;
+    if (even) {
+      uint64_t d = (uint64_t)wait + (uint64_t)wait * (uint32_t)k / 4;
+      for (int i = 4; i < stalls && d < kStallBackoffEvenCapMs; i++) d = d * 5 / 4;
+      return d < kStallBackoffEvenCapMs ? (uint32_t)d : kStallBackoffEvenCapMs;
+    }
     uint64_t d = (uint64_t)wait + (uint64_t)wait * (uint32_t)k / 2;
     for (int i = 4; i < stalls && d < kStallBackoffCapMs; i++) d = d * 3 / 2;
     return d < kStallBackoffCapMs || stalls <= 4 ? (uint32_t)d : kStallBackoffCapMs;
@@ -175,17 +193,20 @@ class VoxFetch {
   // re-arms it, so a running answer is never cut short, and one the sender
   // stopped part-way is asked for again in seconds, not after every gap it
   // said was left (a Max clip waited 3 min 36 s). Same as voxMarkedStallWaitMs.
-  static uint32_t markedStallWait(int left, uint32_t gap) {
+  static uint32_t markedStallWait(int left, uint32_t gap, bool even = false) {
     const uint32_t m = markedWait(left, gap);
-    const uint32_t st = stallWait(gap);
+    const uint32_t st = stallWait(gap, even);
     return m < st ? m : st;
   }
   static uint32_t gapRequestDelay(bool relayed, uint32_t packet_gap, uint32_t zero_hop_gap) {
     return relayed ? packet_gap + 1000 : zero_hop_gap + 400;
   }
   // Packets were flowing and stopped: the tail was lost.
-  // Three gaps and 1 s (was 2.5 s). Same as voxStallWait.
-  static uint32_t stallWait(uint32_t packet_gap) { return packet_gap * 3 + 1000; }
+  // Three gaps and 1 s (was 2.5 s); Even faster MediaMesh: two gaps and
+  // 0.7 s. Same as voxStallWait.
+  static uint32_t stallWait(uint32_t packet_gap, bool even = false) {
+    return even ? packet_gap * 2 + 700 : packet_gap * 3 + 1000;
+  }
   // A holder that isn't the sender answers only once the clip's packets have
   // been off the air a while (four zero-hop gaps, at least 2 s), waiting at
   // most kHolderAirWaitMaxMs; its first packet follows about
@@ -214,8 +235,9 @@ class VoxFetch {
   // radio2 packets while relaying it. Other clips don't hold it. 0 to ask now;
   // never past kBusyAirHoldMaxMs after asking. Same as voxBusyAirHoldMs.
   static constexpr uint32_t kBusyAirHoldMaxMs = 180000;
-  static uint32_t busyAirHoldMs(uint32_t since_heard, uint32_t since_asked, uint32_t quiet) {
-    if (since_asked > kBusyAirHoldMaxMs) return 0;
+  static constexpr uint32_t kBusyAirHoldMaxEvenMs = 60000;   // Even faster MediaMesh
+  static uint32_t busyAirHoldMs(uint32_t since_heard, uint32_t since_asked, uint32_t quiet, bool even = false) {
+    if (since_asked > (even ? kBusyAirHoldMaxEvenMs : kBusyAirHoldMaxMs)) return 0;
     return since_heard < quiet ? quiet - since_heard : 0;
   }
   // Unasked packets (a push) stopped with some missing: ask for the rest when
@@ -377,6 +399,7 @@ class VoxFetch {
   Orphan* orphans_ = nullptr;   // kMaxOrphans, allocated on first use (PSRAM)
   int orphan_next_ = 0;
   bool fast_ = false;   // VoxPhotos::setFast turns it on from the setting
+  bool even_ = false;   // VoxPhotos::setEven: Even faster MediaMesh
   bool fec_ = true;     // VoxPhotos::setFec
   // The sessions whose packets were heard last, and when (busyAirHoldMs).
   struct HeardSid { uint32_t sid; uint32_t at; };

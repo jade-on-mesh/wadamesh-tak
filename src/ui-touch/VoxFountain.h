@@ -39,8 +39,12 @@ inline uint32_t repairSid(uint32_t sid) { return sid ^ kSidXor; }
 // Repair packets for a listener missing `missing`: those and a margin.
 inline int needed(int missing) { return missing <= 0 ? 0 : missing + (missing * 15 + 99) / 100 + 1; }
 
-// After a whole clip's first pass: about a tenth, at least 2.
-inline int firstPass(int total) { return total < 2 ? 0 : (total + 9) / 10 + 1; }
+// After a whole clip's first pass: about a tenth, at least 2. Even faster
+// MediaMesh (`even`): about a quarter. As voxFountainFirstPass.
+inline int firstPass(int total, bool even = false) {
+  if (total < 2) return 0;
+  return even ? (total + 3) / 4 + 1 : (total + 9) / 10 + 1;
+}
 
 // Repair packets still owed a listener that rebuilds from them: `uncovered` of
 // the packets it lacks go out only as repair packets, `covered` go out (or went
@@ -69,16 +73,16 @@ inline int neededAt(int missing, int loss_pct) {
 // lost: enough to mend what the worst-placed listener lost without asking
 // again (a request round through repeaters costs a minute or more), never under
 // firstPass. As voxFountainPassShare.
-inline int passShare(int count, int loss_pct) {
+inline int passShare(int count, int loss_pct, bool even = false) {
   if (count < 2) return 0;
   const int l = lossOf(loss_pct), keep = 100 - l;
   const int sized = (count * l * 110 + 100 * keep - 1) / (100 * keep) + 2;
-  const int first = firstPass(count);
+  const int first = firstPass(count, even);
   return sized > first ? sized : first;
 }
 
-inline int owed(int uncovered, int covered, int sent_since, int loss_pct = 0) {
-  const int o = neededAt(uncovered, loss_pct) + passShare(covered, loss_pct) - sent_since;
+inline int owed(int uncovered, int covered, int sent_since, int loss_pct = 0, bool even = false) {
+  const int o = neededAt(uncovered, loss_pct) + passShare(covered, loss_pct, even) - sent_since;
   return o < 0 ? 0 : o;
 }
 

@@ -610,6 +610,8 @@ bool    touchPrefsGetPublicMedia();
 void    touchPrefsSetPublicMedia(bool on);
 bool    touchPrefsGetFastMediaMesh();
 void    touchPrefsSetFastMediaMesh(bool on);
+bool    touchPrefsGetEvenFasterMediaMesh();   // off by default
+void    touchPrefsSetEvenFasterMediaMesh(bool on);
 bool    touchPrefsGetMediaQueue();        // "mm_queue", on by default
 void    touchPrefsSetMediaQueue(bool on);
 bool    touchPrefsGetMediaFec();          // "mm_fec", on by default

@@ -885,6 +885,11 @@ void setFast(bool on) {
   g_serve.setFast(on);
 }
 bool fast() { return g_serve.fast(); }
+void setEven(bool on) {
+  g_fetch.setEven(on);
+  g_serve.setEven(on);
+}
+bool even() { return g_serve.even(); }
 void setAdaptive(bool on) { g_serve.setAdaptive(on); }
 void setQueue(bool on) {
   g_serve.setQueue(on);

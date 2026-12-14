@@ -93,6 +93,11 @@ void setQuick(bool on);
 // (VoxFountain.h), and pace flooded answers closer (FloodPace.h).
 void setFast(bool on);
 bool fast();
+// Even faster MediaMesh (with Fast MediaMesh): shorter waits before asking
+// again, a quarter of repair packets up front, more asks, and voice repair
+// packets sized for a lossy route. Off by default.
+void setEven(bool on);
+bool even();
 // Adaptive spacing (with Fast MediaMesh): answers' packet spacing learns while
 // the farthest listeners lose almost none (FloodPace.h).
 void setAdaptive(bool on);
