@@ -592,11 +592,13 @@ Standalones and apps without it still get every packet itself: they don't ask fo
 
 **Even Faster MediaMesh (experimental)** (**Settings → MediaMesh → Fast MediaMesh → Even Faster MediaMesh (experimental)**, off by default, needs Fast MediaMesh). As in MeshCore Open TAK, from the analyzer's MediaMesh data (Dec 2026), where radio2's airtime was nearly all free and about half of a photo's time went on waiting before asking again:
 - **No asking over an answer still on its way** (`VoxFetch::answerLeftMs`). Once an answer starts arriving it isn't asked again until the rest could have come, at the holder's slowest spacing, and a second over. A stall still asks after three packet gaps and 1 s: two gaps and 0.7 s (the first version) cut answers off on lossy 5–6 hop routes.
-- **Asking only for what repair packets don't cover** (`VoxFetch::repairAwareAsk`). Repair packets here stand in for as many missing packets, so a request asks for the missing count less those, and one spare.
+- **Asking only for what repair packets don't cover** (`VoxFetch::repairAwareAsk`). Repair packets here stand in for as many missing packets, so a request asks for the missing count less those, and one spare. On a route losing more than holders allow for, it grows by how much of the last answer came (`VoxFetch::arrivalPct`), up to all that's missing; the wait for a started answer allows for the repair packets a holder adds for loss.
 - **Shorter waits before asking again** (`VoxFetch.h`, `VoxFetch.cpp`). An answer expected after 2 airtimes and 400 ms a hop with a 1.5 s margin on fast packets (not 700 ms and 2.5 s); backoff a quarter longer per request that brought nothing, at most 1 minute (not 4); a request held for its own transfer on the air asks again after 1 minute at most (not 3).
 - **More repair packets, more asks** (`VoxFountain.h`, `VoxServe.cpp`). About a quarter of a clip's packet count in repair packets per pass (not a tenth), and two more requests in a row (half as many again in all) before giving up. A voice clip's repair packets are sized for 25% loss, so far listeners finish without asking.
 
 Standalones and phones with it on and off work together; only this standalone's own requests and answers change.
+
+**Repair packets count as progress** (with or without Even Faster MediaMesh, `VoxFetch::piecesHeld`): how long a transfer keeps asking, and whether a request brought anything, count repair packets as well as packets.
 
 **Rolling back.** Switch Fast MediaMesh off, on one standalone or on all of them, and transfers work exactly as they did before. That covers the requests, the answers and the spacing. Standalones and phones with it on and off still work together. To take it out of the firmware altogether, revert the pull request that added it (and the app's).
 

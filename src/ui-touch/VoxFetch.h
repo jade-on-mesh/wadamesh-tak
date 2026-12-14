@@ -207,19 +207,42 @@ class VoxFetch {
   // Even Faster MediaMesh: how much longer a started answer could still be
   // coming: `asked` packets `gap` apart from the first, heard `since_first`
   // ms ago, and a second over; 0 when it could be over. As voxAnswerLeftMs.
+  // With the repair packets a holder adds for loss (up to a third more).
   static uint32_t answerLeftMs(int asked, uint32_t gap, uint32_t since_first) {
     if (asked <= 1 || gap == 0) return 0;
-    const uint64_t end = (uint64_t)(asked - 1) * gap + 1000;
+    const int sent = asked + (asked + 2) / 3;
+    const uint64_t end = (uint64_t)(sent - 1) * gap + 1000;
     return end > since_first ? (uint32_t)(end - since_first) : 0;
   }
   // Even Faster MediaMesh: how many of `missing` to ask for with `held`
   // repair packets here (they stand in for as many), and one spare. As
   // voxRepairAwareAsk.
-  static int repairAwareAsk(int missing, int held) {
+  // `arrival_pct`: how much of the last answer came (arrivalPct); on a route
+  // losing more than holders size for, the ask grows to make up for it.
+  static constexpr int kMinArrivalPct = 25;
+  static int repairAwareAsk(int missing, int held, int arrival_pct = 100) {
     if (missing <= 0) return 0;
     if (held <= 0) return missing;
-    const int n = missing - held + 1;
-    return n < 1 ? 1 : (n > missing ? missing : n);
+    const int need = missing - held + 1;
+    if (need < 1) return 1;
+    const int pct = arrival_pct < kMinArrivalPct ? kMinArrivalPct : (arrival_pct > 100 ? 100 : arrival_pct);
+    const int n = (need * 100 + pct - 1) / pct;
+    return n > missing ? missing : n;
+  }
+  // How much of the last answer came, as a percentage: `gained` packets and
+  // repair packets since a request for `asked`. As voxArrivalPct.
+  static int arrivalPct(int gained, int asked) {
+    if (asked <= 0) return 100;
+    int p = gained * 100 / asked;
+    if (p < kMinArrivalPct) p = kMinArrivalPct;
+    return p > 100 ? 100 : p;
+  }
+  // Packets and repair packets here (a repair packet stands in for a missing
+  // one), at most `total`: for the stall budget and whether a request
+  // brought anything. As voxPiecesHeld.
+  static int piecesHeld(int packets, int repairs, int total) {
+    const int n = packets + repairs;
+    return n > total ? total : n;
   }
   // A holder that isn't the sender answers only once the clip's packets have
   // been off the air a while (four zero-hop gaps, at least 2 s), waiting at
@@ -313,6 +336,8 @@ class VoxFetch {
     bool sent_dm = false;
     Method last = kNone;
     int at_last_attempt = 0;
+    int pieces_at_last = 0;      // packets and repair packets at the latest request
+    int last_arrival_pct = 100;  // how much of the answer before it came
     int expected_last = -1;
     bool timer_on = false;
     uint32_t deadline = 0;

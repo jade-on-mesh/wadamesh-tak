@@ -369,6 +369,11 @@ void VoxFetch::attempt(Session& s) {
   if (m == kChannel) s.tried_channel = true;
   if (m == kZeroHop) s.tried_zero_hop = true;
   s.at_last_attempt = s.asm_.total() ? s.asm_.received() : 0;
+  {
+    const int pieces = piecesHeld(s.at_last_attempt, s.n_repairs, s.total);
+    if (s.asked_n > 0) s.last_arrival_pct = arrivalPct(pieces - s.pieces_at_last, s.asked_n);
+    s.pieces_at_last = pieces;
+  }
   s.rx_last_ms = 0;   // the next packet starts a new burst
   s.asked_ms = io_.nowMs();
   s.busy_logged = false;
@@ -385,10 +390,10 @@ void VoxFetch::attempt(Session& s) {
   // Even Faster MediaMesh: repair packets here stand in for as many missing
   // packets: ask only for the rest, and one spare.
   if (evenOn() && fec_ && any && s.n_repairs > 0) {
-    const int n = repairAwareAsk(n_missing, s.n_repairs);
+    const int n = repairAwareAsk(n_missing, s.n_repairs, s.last_arrival_pct);
     if (n < n_missing) {
-      logf("[VOX] fetch %08lx: %d repair packets here: asking for %d of the %d missing", (unsigned long)s.sid,
-           (int)s.n_repairs, n, n_missing);
+      logf("[VOX] fetch %08lx: %d repair packets here: asking for %d of the %d missing (%d%% of the last answer came)",
+           (unsigned long)s.sid, (int)s.n_repairs, n, n_missing, s.last_arrival_pct);
       n_missing = n;
     }
   }
@@ -519,7 +524,9 @@ void VoxFetch::onTimeout(Session& s) {
     }
   }
   const int got = s.storage ? s.asm_.received() : 0;
-  const int stall_budget = stallBudget(got, s.total, evenOn());
+  // Repair packets count: each stands in for a missing packet.
+  const int pieces = piecesHeld(got, s.n_repairs, s.total);
+  const int stall_budget = stallBudget(pieces, s.total, evenOn());
   if (s.asked_ms) {
     if (s.answered && s.rx_gaps)
       logf("[VOX] fetch %08lx: timeout, %d/%d, asked %lu ms ago, packets ~%lu ms apart", (unsigned long)s.sid,
@@ -528,7 +535,7 @@ void VoxFetch::onTimeout(Session& s) {
       logf("[VOX] fetch %08lx: timeout, %d/%d, asked %lu ms ago, %s", (unsigned long)s.sid, got, (int)s.total,
            (unsigned long)(io_.nowMs() - s.asked_ms), s.answered ? "one packet came" : "nothing came");
   }
-  if (got > s.at_last_attempt) {
+  if (pieces > s.pieces_at_last) {
     s.stalls = 0;
     // A zero-hop request that brought packets: keep asking that way.
     if (s.last == kZeroHop) s.tried_zero_hop = false;

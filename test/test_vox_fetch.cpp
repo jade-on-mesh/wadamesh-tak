@@ -584,8 +584,8 @@ int main() {
     assert(VoxFetch::busyAirHoldMs(0, 61000, 4000, true) == 0);
     assert(VoxFetch::busyAirHoldMs(0, 61000, 4000) == 4000);
     // A started answer isn't asked over (Dec 13 log: 17 asked, ~2.3 s apart).
-    assert(VoxFetch::answerLeftMs(17, 2297, 10300) == 16u * 2297 + 1000 - 10300);
-    assert(VoxFetch::answerLeftMs(17, 2297, 40000) == 0);
+    assert(VoxFetch::answerLeftMs(17, 2297, 10300) == 22u * 2297 + 1000 - 10300);
+    assert(VoxFetch::answerLeftMs(17, 2297, 60000) == 0);
     assert(VoxFetch::answerLeftMs(1, 2297, 0) == 0);
     // Repair packets held stand in for missing ones (Dec 13 logs).
     assert(VoxFetch::repairAwareAsk(11, 9) == 3);
@@ -593,6 +593,18 @@ int main() {
     assert(VoxFetch::repairAwareAsk(9, 12) == 1);
     assert(VoxFetch::repairAwareAsk(0, 3) == 0);
     assert(VoxFetch::repairAwareAsk(4, 1) == 4);
+    // A lossy route asks for more (Dec 13: 7 missing, 4 held, half came).
+    assert(VoxFetch::repairAwareAsk(7, 4, 50) == 7);
+    assert(VoxFetch::repairAwareAsk(11, 9, 50) == 6);
+    assert(VoxFetch::repairAwareAsk(11, 9, 10) == 11);
+    assert(VoxFetch::arrivalPct(2, 4) == 50);
+    assert(VoxFetch::arrivalPct(0, 4) == VoxFetch::kMinArrivalPct);
+    assert(VoxFetch::arrivalPct(9, 4) == 100);
+    assert(VoxFetch::arrivalPct(0, 0) == 100);
+    // Repair packets count toward the stall budget (Dec 13: 5 + 9 of 17).
+    assert(VoxFetch::piecesHeld(5, 9, 17) == 14);
+    assert(VoxFetch::piecesHeld(10, 9, 17) == 17);
+    assert(VoxFetch::stallBudget(VoxFetch::piecesHeld(5, 9, 17), 17) == 8);
   }
 
   // 15. A requested transfer whose last packet is lost: the stall is noticed
