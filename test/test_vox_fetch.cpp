@@ -571,7 +571,6 @@ int main() {
     assert(VoxFetch::stallBackoff(10000, 9) == 227812);  // as the app's voxStallBackoff
     assert(VoxFetch::stallBackoff(10000, 12) == VoxFetch::kStallBackoffCapMs);
     // Even faster MediaMesh: as the app's `even` (vox_timing_test.dart).
-    assert(VoxFetch::stallWait(800, true) == 2300);
     assert(VoxFetch::attemptBudget(17, true) == 22);
     assert(VoxFetch::attemptBudget(234, true) == 73);
     assert(VoxFetch::stallBudget(0, 234, true) == VoxFetch::kMaxStalls + 2);
@@ -582,9 +581,18 @@ int main() {
     assert(VoxFetch::stallBackoff(10000, 4, true) == 20000);
     assert(VoxFetch::stallBackoff(10000, 5, true) == 25000);
     assert(VoxFetch::stallBackoff(10000, 9, true) == VoxFetch::kStallBackoffEvenCapMs);
-    assert(VoxFetch::markedStallWait(100, 2100, true) == VoxFetch::stallWait(2100, true));
     assert(VoxFetch::busyAirHoldMs(0, 61000, 4000, true) == 0);
     assert(VoxFetch::busyAirHoldMs(0, 61000, 4000) == 4000);
+    // A started answer isn't asked over (Dec 13 log: 17 asked, ~2.3 s apart).
+    assert(VoxFetch::answerLeftMs(17, 2297, 10300) == 16u * 2297 + 1000 - 10300);
+    assert(VoxFetch::answerLeftMs(17, 2297, 40000) == 0);
+    assert(VoxFetch::answerLeftMs(1, 2297, 0) == 0);
+    // Repair packets held stand in for missing ones (Dec 13 logs).
+    assert(VoxFetch::repairAwareAsk(11, 9) == 3);
+    assert(VoxFetch::repairAwareAsk(11, 0) == 11);
+    assert(VoxFetch::repairAwareAsk(9, 12) == 1);
+    assert(VoxFetch::repairAwareAsk(0, 3) == 0);
+    assert(VoxFetch::repairAwareAsk(4, 1) == 4);
   }
 
   // 15. A requested transfer whose last packet is lost: the stall is noticed

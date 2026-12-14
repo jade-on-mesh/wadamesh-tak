@@ -21214,7 +21214,7 @@ static void buildFastMediaMeshCard() {
                "Repair packets that mend every listener's gaps at once, and closer packet spacing through "
                "repeaters. Switch off to go back to the way transfers worked before.",
                VoxPhotos::fast(), fastMediaMeshToggleCb);
-  setSwitchRow(c, "Even faster MediaMesh",
+  setSwitchRow(c, "Even Faster MediaMesh (experimental)",
                "Asks again sooner for missing pieces, with waits sized for the route, sends more repair packets up "
                "front and keeps asking longer before giving up. Voice messages carry enough repair packets that far "
                "listeners rarely need to ask. Needs Fast MediaMesh.",

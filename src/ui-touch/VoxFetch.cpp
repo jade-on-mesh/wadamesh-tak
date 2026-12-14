@@ -240,7 +240,7 @@ uint32_t VoxFetch::waitFor(Session& s) {
   const int h = hops(s);
   // Once packets flow the stream is live: silence for a few packet gaps means
   // its tail was lost, not that the request is still on its way.
-  if (s.st == kReceiving) return stallWait(burstGap(s), evenOn());
+  if (s.st == kReceiving) return stallWait(burstGap(s));
   // voxAnswerWaitMs: on MediaMesh's fast packets (under 400 ms) a channel
   // request is the request and the answer (2 trips), and the margin 2.5 s plus
   // the sender's longest wait for the request's flood to clear, not 8 s.
@@ -376,11 +376,22 @@ void VoxFetch::attempt(Session& s) {
   // than the sender answer only once it's quiet.
   s.air_busy_at_ask = s.heard_ms && s.asked_ms - s.heard_ms < airQuietMs(zeroHopGap());
   s.answered = false;
+  s.first_answer_ms = 0;
 
   uint8_t missing[VoxWire::kMaxPackets];
   int n_missing = 0;
   if (s.storage) n_missing = s.asm_.missing(missing);
   bool any = s.storage && s.asm_.received() > 0;
+  // Even Faster MediaMesh: repair packets here stand in for as many missing
+  // packets: ask only for the rest, and one spare.
+  if (evenOn() && fec_ && any && s.n_repairs > 0) {
+    const int n = repairAwareAsk(n_missing, s.n_repairs);
+    if (n < n_missing) {
+      logf("[VOX] fetch %08lx: %d repair packets here: asking for %d of the %d missing", (unsigned long)s.sid,
+           (int)s.n_repairs, n, n_missing);
+      n_missing = n;
+    }
+  }
   s.expected_last = (any && n_missing) ? missing[n_missing - 1] : s.total - 1;
   // A retry before any packet came in: list the packets rather than ask for
   // "all", so the request can be salted (an unsalted repeat is dropped as
@@ -392,6 +403,7 @@ void VoxFetch::attempt(Session& s) {
     any = true;
     s.expected_last = (n_missing < VoxWire::kSaltedFetchIndices ? n_missing : VoxWire::kSaltedFetchIndices) - 1;
   }
+  s.asked_n = any ? n_missing : s.total;
   const int salt = nextSalt(s);
 
   uint8_t key6[6];
@@ -492,6 +504,17 @@ void VoxFetch::onTimeout(Session& s) {
              "again", (unsigned long)s.sid, (unsigned long)(now - transfer_heard));
       }
       arm(s, hold);
+      return;
+    }
+  }
+  // Even Faster MediaMesh: the answer has started and the rest of it could
+  // still be on its way (at the holder's slowest spacing): wait for it
+  // rather than ask again over it.
+  if (evenOn() && s.first_answer_ms) {
+    const uint32_t gap = s.last == kChannel ? floodpace::slowGapMs(airMs(s)) : packetGap(false, hops(s), airMs(s));
+    const uint32_t left = answerLeftMs(s.asked_n, gap, io_.nowMs() - s.first_answer_ms);
+    if (left) {
+      arm(s, left);
       return;
     }
   }
@@ -694,6 +717,7 @@ void VoxFetch::afterPacket(Session& s, int index, int left) {
   s.remote_quiet = false;
   if (s.st == kRequesting || s.st == kReceiving) {
     noteGap(s, s.last_touch);
+    if (!s.first_answer_ms && s.asked_ms) s.first_answer_ms = s.last_touch;   // a packet or a repair packet
     if (!s.answered && s.asked_ms && index >= 0) {
       s.answered = true;
       logf("[VOX] fetch %08lx: first packet %lu ms after asking", (unsigned long)s.sid,
@@ -712,7 +736,7 @@ void VoxFetch::afterPacket(Session& s, int index, int left) {
       // A marked packet: `left` more of the answer to come. None: it's over and
       // the gaps are final. Else the rest should take that many gaps.
       const uint32_t gap = s.rx_gaps ? s.rx_gap_ms : burstGap(s);
-      arm(s, markedStallWait(left, gap, evenOn()));
+      arm(s, markedStallWait(left, gap));
       if (left == 0)
         logf("[VOX] fetch %08lx: answer over (marked), %d missing", (unsigned long)s.sid,
              s.asm_.total() - s.asm_.received());
@@ -728,7 +752,7 @@ void VoxFetch::afterPacket(Session& s, int index, int left) {
     // spread out). Elsewhere (a DM thumbnail) only the bubble changes then.
     const uint32_t air = airMs(s);
     const uint32_t gap = s.relayed ? packetGap(true, 0, air) : zeroHopGap(air);
-    arm(s, stallWait(gap, evenOn()) + io_.random32() % 1500);
+    arm(s, stallWait(gap) + io_.random32() % 1500);
   }
   io_.changed(s.sid);
 }

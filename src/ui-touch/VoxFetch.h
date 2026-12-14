@@ -193,19 +193,33 @@ class VoxFetch {
   // re-arms it, so a running answer is never cut short, and one the sender
   // stopped part-way is asked for again in seconds, not after every gap it
   // said was left (a Max clip waited 3 min 36 s). Same as voxMarkedStallWaitMs.
-  static uint32_t markedStallWait(int left, uint32_t gap, bool even = false) {
+  static uint32_t markedStallWait(int left, uint32_t gap) {
     const uint32_t m = markedWait(left, gap);
-    const uint32_t st = stallWait(gap, even);
+    const uint32_t st = stallWait(gap);
     return m < st ? m : st;
   }
   static uint32_t gapRequestDelay(bool relayed, uint32_t packet_gap, uint32_t zero_hop_gap) {
     return relayed ? packet_gap + 1000 : zero_hop_gap + 400;
   }
   // Packets were flowing and stopped: the tail was lost.
-  // Three gaps and 1 s (was 2.5 s); Even faster MediaMesh: two gaps and
-  // 0.7 s. Same as voxStallWait.
-  static uint32_t stallWait(uint32_t packet_gap, bool even = false) {
-    return even ? packet_gap * 2 + 700 : packet_gap * 3 + 1000;
+  // Three gaps and 1 s (was 2.5 s). Same as voxStallWait.
+  static uint32_t stallWait(uint32_t packet_gap) { return packet_gap * 3 + 1000; }
+  // Even Faster MediaMesh: how much longer a started answer could still be
+  // coming: `asked` packets `gap` apart from the first, heard `since_first`
+  // ms ago, and a second over; 0 when it could be over. As voxAnswerLeftMs.
+  static uint32_t answerLeftMs(int asked, uint32_t gap, uint32_t since_first) {
+    if (asked <= 1 || gap == 0) return 0;
+    const uint64_t end = (uint64_t)(asked - 1) * gap + 1000;
+    return end > since_first ? (uint32_t)(end - since_first) : 0;
+  }
+  // Even Faster MediaMesh: how many of `missing` to ask for with `held`
+  // repair packets here (they stand in for as many), and one spare. As
+  // voxRepairAwareAsk.
+  static int repairAwareAsk(int missing, int held) {
+    if (missing <= 0) return 0;
+    if (held <= 0) return missing;
+    const int n = missing - held + 1;
+    return n < 1 ? 1 : (n > missing ? missing : n);
   }
   // A holder that isn't the sender answers only once the clip's packets have
   // been off the air a while (four zero-hop gaps, at least 2 s), waiting at
@@ -313,6 +327,8 @@ class VoxFetch {
     uint8_t rx_gaps = 0;       // how many gaps that is from
     uint32_t asked_ms = 0;     // when the last request went out (the log's timing)
     bool answered = false;     // a packet came since
+    uint32_t first_answer_ms = 0;   // its answer's first packet or repair packet
+    int asked_n = 0;                // how many packets it asked for
     bool busy_logged = false;  // "MediaMesh still busy" logged since the request
     uint32_t heard_ms = 0;     // when any packet of it was last heard, from anyone (copies too)
     // Unasked packets (a push, a thumbnail, another listener's answer) stopped
