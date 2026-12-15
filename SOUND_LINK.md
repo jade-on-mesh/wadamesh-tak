@@ -96,6 +96,11 @@ phone's 48 kHz audio, so the radios neither send nor hear it.
   its own 1.5 seconds after the recording, clip or decode ends. If the
   listener is in the middle of decoding a message and can't stop within
   1.5 seconds, a recording says "Stopping Sound link - try again".
+- Listening also gives way to anything else waiting for the audio worker,
+  such as a photo thumbnail being made in the background, a queued voice
+  clip or a map tile. Before this, on a T-Deck short of internal RAM, a
+  thumbnail decode queued behind the listener and never ran, and every photo
+  you then opened showed "Decoding photo..." and nothing more.
 
 Code: `src/ui-touch/SoundLinkCore.h` (format, links, resampler; host-tested
 by `test/build_sound_link_test.sh`), `src/ui-touch/SoundLinkUI.inc` (the page,
