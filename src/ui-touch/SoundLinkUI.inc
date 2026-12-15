@@ -174,6 +174,24 @@ static bool wantListen() {
   return s_cfg.listen || (s_listen_until && (int32_t)(millis() - s_listen_until) < 0);
 }   // listening resumes a few seconds after boot
 
+// Listening gives way to a photo or a voice message someone opened (yieldMic):
+// not again until this time, nor while the mic records or the worker is busy.
+static uint32_t s_yield_until = 0;
+static bool yielding() {
+  const uint32_t now = millis();
+  if (s_yield_until && (int32_t)(now - s_yield_until) < 0) return true;
+  if (!s_yield_until) return false;
+  // Still in use: a recording, a decode, a clip on the worker. Wait a little
+  // after it ends, so a clip's tail isn't heard as a message.
+  if (VoxMic::state() == VoxMic::kRecording || VoxAv1Job::state() == VoxAv1Job::kRunning ||
+      !VoxAudioTask::available() || luaAudioActive()) {
+    s_yield_until = now + 1500;
+    return true;
+  }
+  s_yield_until = 0;
+  return false;
+}
+
 struct Out { char msg[soundlink::kMaxBytes + 1]; uint8_t proto; uint8_t volume; };
 static Out s_queue[kQueueMax];
 static int s_queue_n = 0;
@@ -532,7 +550,8 @@ static void loopTick() {
   switch (s_st) {
     case St::Idle:
       if (s_queue_n) startTx();
-      else if (wantListen() && (int32_t)(now - s_rx_retry_at) >= 0 && !startRx()) s_rx_retry_at = now + 5000;
+      else if (wantListen() && !yielding() && (int32_t)(now - s_rx_retry_at) >= 0 && !startRx())
+        s_rx_retry_at = now + 5000;
       break;
     case St::Rx:
       if (s_job_done) {   // ended by itself: the mic or memory
@@ -893,8 +912,31 @@ static void pageOpen() {
   if (g_statusbar.root) lv_obj_move_foreground(g_statusbar.root);
 }
 
+// A photo or a voice message was opened: stop listening now, so the mic and
+// the shared worker are free, and listen again once it's done. Waits up to
+// 1.5 s for the listener to stop; false if it hasn't yet (it soon will).
+bool yieldMic() {
+  s_yield_until = millis() + 1500;
+  if (s_st != St::Rx && s_st != St::StoppingRx) return true;
+  s_job_stop = true;
+  const uint32_t t0 = millis();
+  while (!s_job_done && millis() - t0 < 1500) vTaskDelay(pdMS_TO_TICKS(10));
+  if (!s_job_done) {
+    s_st = St::StoppingRx;   // loopTick finishes it
+    return false;
+  }
+  VoxMic::rawStop();
+  s_st = St::Idle;
+  s_ver++;
+  Serial.println("[SOUND] listening paused for a photo or voice message");
+  return true;
+}
+
 }  // namespace soundui
 
 void soundLinkOnChannelText(int idx, const char* text) { soundui::onChannelText(idx, text); }
+[[maybe_unused]] static bool soundLinkYieldMic() { return soundui::yieldMic(); }
 
+#else
+[[maybe_unused]] static bool soundLinkYieldMic() { return true; }
 #endif  // CAP_SOUND_LINK

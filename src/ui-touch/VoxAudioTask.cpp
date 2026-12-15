@@ -164,6 +164,13 @@ bool waiting() {
 }
 
 bool isWorker() { return s_worker && xTaskGetCurrentTaskHandle() == s_worker; }
+
+void holdTurn() {
+  if (!isWorker()) return;
+  portENTER_CRITICAL(&s_mux);
+  s_cur_bg = false;
+  portEXIT_CRITICAL(&s_mux);
+}
 }  // namespace VoxAudioTask
 
 #else  // host builds (web)
@@ -178,6 +185,7 @@ bool queued() { return false; }
 bool post(void (*)(void*), void*) { return false; }
 bool waiting() { return false; }
 bool isWorker() { return false; }
+void holdTurn() {}
 }  // namespace VoxAudioTask
 
 #endif

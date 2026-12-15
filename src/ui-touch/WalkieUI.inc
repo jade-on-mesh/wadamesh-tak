@@ -494,6 +494,8 @@ static bool txBegin(const char** why) {
   if (s_job_running) { *why = "Audio is busy"; return false; }
 #endif
   if (luaAudioActive() || s_notify_playing || s_vox_voice_sid) { *why = "Audio is busy"; return false; }
+  // Sound link's listener has the mic: it stops for the talk.
+  if (!soundLinkYieldMic()) { *why = "Stopping Sound link - try again"; return false; }
   __atomic_store_n(&s_lua_audio_active, true, __ATOMIC_RELEASE);   // chimes would be recorded
   s_tx_owns_audio = true;
   if (!VoxMic::start(WalkieWire::kMode, why)) {

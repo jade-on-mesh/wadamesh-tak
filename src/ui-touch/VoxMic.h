@@ -94,4 +94,8 @@ bool waiting();
 // The caller is the worker itself (a job that would wait on another job
 // must run it inline instead).
 bool isWorker();
+// Called by a posted job that won't give way between steps (a photo decode):
+// run() then says the worker is busy, so recording or a clip makes its own
+// task rather than wait for the whole job.
+void holdTurn();
 }  // namespace VoxAudioTask
