@@ -32,6 +32,7 @@ GIFs work the way they do in MeshCore Open. A GIF is sent as `g:<id>`, a Giphy G
 - What the server sends is decoded, whatever the link says. A `.jpg` link that serves a WebP still shows.
 - A GIF shows its first frame. Animated WebP isn't supported.
 - A picture too big to decode in the memory that's free is scaled down while decoding if it's a baseline JPEG. Otherwise it's refused, and the log says why.
+- A preview that fails in the background leaves the bubble as text, with no message on screen (the log says why). Tapping the link opens the picture, or says why it can't.
 - A failed download isn't retried until the radio restarts, except one that failed for want of Wi-Fi.
 - Only on boards with the web reader (`CAP_WEB_BROWSER`). The 2 MB Heltec V4 can't fit the HTTPS handshake.
 

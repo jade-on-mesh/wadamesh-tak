@@ -911,13 +911,9 @@ static void linkImgTick() {
         s_li_retry_ms = millis() + 30000;
       } else {
         s_li_tried[s_li_tried_at++ % (sizeof s_li_tried / sizeof s_li_tried[0])] = id;
-        // A picture that won't come says why, rather than the bubble just staying
-        // text (each link is tried once a boot, so this is once too).
-        if (j.res != linkimg::kOk && g_lv.task) {
-          char msg[96];
-          snprintf(msg, sizeof msg, "%s: %s", TR("Linked picture"), TR(linkImgWhy(j)));
-          g_lv.task->showAlert(msg, 2600);
-        }
+        // A preview that won't come leaves the bubble as text, quietly: its toast
+        // landed on whatever was opened at the time (a photo, most often) and read
+        // as that failing. Tapping the link opens it and says why if it can't.
       }
     }
     j.px = nullptr;
