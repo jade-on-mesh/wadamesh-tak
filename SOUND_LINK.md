@@ -90,9 +90,12 @@ phone's 48 kHz audio, so the radios neither send nor hear it.
 - ggwave needs about 1.4 MB of PSRAM while listening and about 1.7 MB while
   playing, freed in between. It needs no internal RAM beyond the mic's I2S
   driver.
-- Voice messages and Sound link share the mic. Recording asks you to stop
-  listening first. On the P4, which has one audio lock for the mic and the
-  speaker, voice clips also wait until listening stops.
+- Listening gives way to what you open. Recording a voice message or a walkie
+  talk, playing a voice clip, or opening a photo stops it at once (it holds
+  the mic and the audio worker a photo decode may need). It listens again on
+  its own 1.5 seconds after the recording, clip or decode ends. If the
+  listener is in the middle of decoding a message and can't stop within
+  1.5 seconds, a recording says "Stopping Sound link - try again".
 
 Code: `src/ui-touch/SoundLinkCore.h` (format, links, resampler; host-tested
 by `test/build_sound_link_test.sh`), `src/ui-touch/SoundLinkUI.inc` (the page,

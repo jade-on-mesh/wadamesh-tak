@@ -35261,6 +35261,9 @@ static void fmVoxPhotoPollCb(lv_timer_t*) {
   if (g_lv.task) g_lv.task->showAlert(msg, 3500);
 }
 
+// Sound link stops listening for a photo or voice message opened (SoundLinkUI.inc).
+[[maybe_unused]] static bool soundLinkYieldMic();
+
 static void fmVoxPhotoStart(const char* name, const uint8_t* payload, size_t len) {
 #if VOX_AV1_AVAILABLE
   const uint32_t sid = s_vox_open_sid;
@@ -35281,6 +35284,7 @@ static void fmVoxPhotoStart(const char* name, const uint8_t* payload, size_t len
     return;
   }
   voxLastMakeRoom();
+  soundLinkYieldMic();   // its listener holds the worker the decode may need
   if (!VoxAv1Job::start(payload, len)) {
     if (g_lv.task) g_lv.task->showAlert(TR("Already decoding a photo"), 1500);
     return;
@@ -89333,6 +89337,7 @@ static void voxVoiceTask(void* arg) {   // when the audio worker is busy or miss
 static bool voxVoicePlay(uint32_t sid, const char** err) {
   if (s_vox_voice_sid) { *err = "Already playing"; return false; }
   if (luaAudioActive() || s_notify_playing) { *err = "Audio is busy"; return false; }
+  soundLinkYieldMic();   // Sound link stops listening while the clip plays
 #if defined(HAS_TDISPLAY_P4)
   // The P4's mic and speaker share one lock: playing would wait for Sound link to stop.
   if (VoxMic::rawActive()) { *err = "Sound link is listening - stop it to play"; return false; }
@@ -89658,6 +89663,11 @@ static void voxMicBegin(LvChatPanel* p, bool by_key) {
   if (s_mic_pill || g_lv.task->activeThreadIdx() < 0) return;
   if (luaAudioActive() || s_notify_playing || s_vox_voice_sid) {
     g_lv.task->showAlert(TR("Audio is busy"), 1500);
+    return;
+  }
+  // Sound link's listener has the mic: it stops for the recording.
+  if (!soundLinkYieldMic()) {
+    g_lv.task->showAlert(TR("Stopping Sound link - try again"), 1500);
     return;
   }
   // Voice goes on MediaMesh (radio2) only, never the main mesh.
