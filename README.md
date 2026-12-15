@@ -39,6 +39,7 @@ stops with "too big for this radio's slots: install once over USB".
 - Seeed SenseCAP Indicator D1L: env `sensecap_indicator_companion_radio_touch` (experimental, community port, PR #682)
 - Elecrow CrowPanel Advanced 10.1 (ESP32-P4): built from `crowpanel_p4_101/` (ESP-IDF), one image per board revision with `WADA_CP_REV=1.0|1.1|1.2` (experimental, not yet tested on hardware; requires an SX1262 in the wireless slot)
 - Attaky Mesh Series: env `attaky_mesh_series_companion_radio_touch` (beta)
+- Attaky Mesh Deck Pager 1W 6X (v1.9 module): env `attaky_mesh_series_v19_companion_radio_touch` (beta, community port, PR #987)
 - Elecrow CrowPanel Advance 3.5: env `crowpanel_35_companion_radio_touch` (beta, hardware validation pending; requires an SX1262 in the expansion slot)
 - Elecrow CrowPanel Advance 5.0: env `crowpanel_50_companion_radio_touch` (beta, hardware validation pending; requires an SX1262 in the wireless slot and the DIP switch set to it)
 - Elecrow CrowPanel Advance 7.0: env `crowpanel_70_companion_radio_touch` (experimental, untested on hardware; the 5.0 build at 7 inches, with the same SX1262 slot and DIP switch)
