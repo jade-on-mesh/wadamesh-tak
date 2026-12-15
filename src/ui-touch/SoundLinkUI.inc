@@ -165,6 +165,8 @@ enum class St : uint8_t { Idle, Rx, StoppingRx, Tx };
 static St s_st = St::Idle;
 static volatile bool s_job_stop = false;
 static volatile bool s_job_done = true;
+// The listener stopped because another job was waiting for the shared worker.
+static volatile bool s_gave_way = false;
 static const char* volatile s_job_err = nullptr;
 static volatile int s_level = 0;          // mic peak, 0..100
 static char s_err[96] = "";               // why listening or playing failed (shown on the page)
@@ -269,8 +271,13 @@ static void rxJob(void*) {
     int16_t mic[256];
     int16_t hi[256 * 3 / 2 + 4];
     int have = 0;
+    // On the shared worker, listening never ends by itself, so anything queued
+    // behind it (a photo or thumbnail decode, a voice message, a map tile)
+    // would wait for good. Give way to it; listening resumes once it's done.
+    const bool on_worker = VoxAudioTask::isWorker();
     while (!s_job_stop) {
       if (s_reader_err) { s_job_err = s_reader_err; break; }
+      if (on_worker && VoxAudioTask::waiting()) { s_gave_way = true; break; }
       const uint32_t r = s_ring_r;
       const uint32_t avail = __atomic_load_n(&s_ring_w, __ATOMIC_ACQUIRE) - r;
       if (!avail) { vTaskDelay(pdMS_TO_TICKS(8)); continue; }
@@ -350,6 +357,7 @@ static void jobTask(void* fn) {   // when the audio worker is busy or missing
 static bool runJob(void (*fn)(void*)) {
   s_job_stop = false;
   s_job_err = nullptr;
+  s_gave_way = false;
   s_job_done = false;
   if (VoxAudioTask::run(fn, nullptr)) return true;
   if (xTaskCreate(jobTask, "sound_link", 16 * 1024, (void*)fn, 3, nullptr) == pdPASS) return true;
@@ -554,7 +562,14 @@ static void loopTick() {
         s_rx_retry_at = now + 5000;
       break;
     case St::Rx:
-      if (s_job_done) {   // ended by itself: the mic or memory
+      if (s_job_done && s_gave_way) {   // another job wanted the worker: not an error
+        VoxMic::rawStop();
+        s_gave_way = false;
+        s_st = St::Idle;
+        s_yield_until = now + 1500;   // yielding() then waits for the worker to be free
+        s_ver++;
+        Serial.println("[SOUND] listening paused: the audio worker has a job waiting");
+      } else if (s_job_done) {   // ended by itself: the mic or memory
         VoxMic::rawStop();
         setErr(s_job_err ? s_job_err : "Stopped");
         s_st = St::Idle;
