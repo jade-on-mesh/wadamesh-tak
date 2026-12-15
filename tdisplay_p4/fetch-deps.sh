@@ -70,6 +70,9 @@ vend "MicroNMEA"
 vend "AsyncTCP"
 vend "ESPAsyncWebServer"
 vend "AsyncElegantOTA"
+# beta_113 links it (lib_deps symlink://), so it isn't in libdeps any more: the repo copy.
+[ -d components/ardlibs/upstream/AsyncElegantOTA ] || { cp -R ../arch/esp32/AsyncElegantOTA \
+    components/ardlibs/upstream/AsyncElegantOTA && echo "  + AsyncElegantOTA (arch/esp32)"; }
 
 touch components/meshcore/CMakeLists.txt components/ardlibs/CMakeLists.txt \
       components/RadioLib/CMakeLists.txt components/wadamesh_app/CMakeLists.txt 2>/dev/null || true
