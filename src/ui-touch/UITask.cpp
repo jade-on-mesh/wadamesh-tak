@@ -35207,19 +35207,24 @@ static void fmVoxPhotoPollCb(lv_timer_t*) {
   VoxAv1Job::Stats st;
   const VoxAv1Result r = VoxAv1Job::finish(&img, &st);
   Serial.printf("[VOX] decode %s: %s (%d) %dx%d %lu ms @%lu MHz, stack %lu/%lu B, heap %lu B, "
-                "internal largest %lu B, PSRAM free %lu B\n", s_vox_name,
+                "internal largest %lu B, PSRAM free %lu B, stack from %u\n", s_vox_name,
                 voxAv1ResultText(r), (int)r, img.width, img.height, (unsigned long)st.decode_ms,
                 (unsigned long)st.cpu_mhz, (unsigned long)st.stack_used, (unsigned long)st.stack_size,
                 (unsigned long)st.heap_peak, (unsigned long)st.internal_largest,
-                (unsigned long)st.psram_free);
+                (unsigned long)st.psram_free, (unsigned)st.how);
   if (r != kVoxAv1Ok) {
     voxAv1Free(img.pixels);
     s_vox_view_sid = 0;
     // The memory picture at the time, so a failure report says which pool ran out.
-    char emsg[160];
-    snprintf(emsg, sizeof emsg, "%s (%d)\ninternal block %lu KB, PSRAM free %lu KB",
+    // And, when no stack was had, why the shared worker couldn't take it.
+    char emsg[200];
+    const char* why = r != kVoxAv1NoStack ? ""
+                      : st.how == 3       ? TR("No audio worker")
+                      : st.how == 4       ? TR("Audio worker busy, its line full")
+                                          : "";
+    snprintf(emsg, sizeof emsg, "%s (%d)\ninternal block %lu KB, PSRAM free %lu KB%s%s",
              TR(voxAv1ResultText(r)), (int)r, (unsigned long)(st.internal_largest / 1024),
-             (unsigned long)(st.psram_free / 1024));
+             (unsigned long)(st.psram_free / 1024), *why ? "\n" : "", why);
     if (g_lv.task) g_lv.task->showAlert(emsg, 5000);
     return;
   }

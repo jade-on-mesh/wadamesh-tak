@@ -76,6 +76,8 @@ void decodeTask(void*) {
 // On the shared worker: at idle priority like our own task (the worker runs
 // audio at 3, which would starve the UI for the whole decode).
 void decodeOnWorker(void*) {
+  // Posted (waiting in the line): it doesn't give way mid-decode.
+  VoxAudioTask::holdTurn();
   const UBaseType_t prio = uxTaskPriorityGet(nullptr);
   vTaskPrioritySet(nullptr, tskIDLE_PRIORITY);
   decodeBody();
@@ -116,8 +118,9 @@ bool start(const uint8_t* payload, size_t len, int max_side) {
   // the 16 KB worker made at boot (with Wi-Fi and BLE up, a Pager's largest
   // free block can be 1 KB: "Not enough internal RAM to start the decoder").
   // The worker may be playing a clip: then try our own task anyway.
+  g_stats.how = 0;
   bool started = g_stats.internal_largest >= kOwnTaskFreeBlock && startOwnTask();
-  if (!started) started = startOnWorker();
+  if (!started && (started = startOnWorker())) g_stats.how = 1;
   if (!started) started = startOwnTask();
   // Short of a 24 KB block and the worker busy (a clip, an update, the Reader):
   // a 16 KB stack of our own, which is all the worker gives a decode anyway.
@@ -127,6 +130,12 @@ bool start(const uint8_t* payload, size_t len, int max_side) {
   if (!started && VoxAudioTask::exists()) {
     g_stack_bytes = kWorkerStackBytes;
     started = VoxAudioTask::runNext(decodeOnWorker, nullptr);
+    // The first-in-line place is taken (a clip someone tapped): join the line
+    // behind it. A T-Deck with a 15 KB largest block failed every photo here.
+    if (!started) started = VoxAudioTask::post(decodeOnWorker, nullptr);
+    g_stats.how = started ? 2 : 4;
+  } else if (!started) {
+    g_stats.how = 3;
   }
   g_stats.stack_size = g_stack_bytes;
   if (!started) {

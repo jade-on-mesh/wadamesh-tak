@@ -31,6 +31,9 @@ struct Stats {
   uint32_t stack_size = 0;    // bytes reserved for the decode task
   uint32_t internal_largest = 0;  // largest free internal-RAM block when the decode started
   uint32_t psram_free = 0;        // free PSRAM when the decode started
+  // How the decode got (or didn't get) a stack: 0 its own task, 1 the worker,
+  // 2 waiting in the worker's line, 3 no worker at all, 4 the worker's line full.
+  uint8_t how = 0;
 };
 
 // Starts decoding `payload` (a whole photo payload: [0x01][AV1 OBUs]). The bytes
