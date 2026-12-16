@@ -61,6 +61,9 @@ vend "MicroNMEA"             # GPS NMEA parsing
 vend "AsyncTCP"              # the core's ESP32Board HTTP-OTA + companion-over-IP transport
 vend "ESPAsyncWebServer"     # WebSocket/HTTP companion server (needs the task WDT on — sdkconfigs/wadamesh)
 vend "AsyncElegantOTA"       # OTA web UI (the core's ESP32Board HTTP-OTA)
+# beta_113 links it (lib_deps symlink://), so it isn't in libdeps any more: the repo copy.
+[ -d components/ardlibs/upstream/AsyncElegantOTA ] || { cp -R ../arch/esp32/AsyncElegantOTA \
+    components/ardlibs/upstream/AsyncElegantOTA && echo "  + AsyncElegantOTA (arch/esp32)"; }
 # NOTE: PubSubClient is deliberately NOT vended — the MQTT bridge is compiled out on the Tanmatsu
 # (HAS_TANMATSU no-op stub in MqttBridge.h); the P4's esp-hosted Wi-Fi isn't wired for it and it
 # crashed the app at boot. Re-add this vend if MQTT is ever brought up on the P4.
