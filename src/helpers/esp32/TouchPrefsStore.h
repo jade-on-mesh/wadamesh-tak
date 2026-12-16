@@ -689,6 +689,9 @@ bool    touchPrefsPinSet(const char* pin);
 // Wrong PIN tries in a row, kept across reboots so restarting does not reset the wait.
 uint8_t touchPrefsPinFails();
 void    touchPrefsSetPinFails(uint8_t n);
+// The PIN pad's keys in a new random order each time it opens (off by default).
+bool    touchPrefsGetPinScramble();
+void    touchPrefsSetPinScramble(bool on);
 // Constellation screensaver. Standalone keys like lock_off, not Config fields: no
 // schema bump, no migration. Both default ON -- the screensaver only runs while
 // charging unless the second is turned off, so a device on battery behaves
