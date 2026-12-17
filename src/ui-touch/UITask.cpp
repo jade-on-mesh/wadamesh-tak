@@ -25317,7 +25317,7 @@ static void buildLockPage() {
                  });
 #if PIN_PAD == 0
     setSwitchRow(c, "Filler keys",
-                 "Unlocking takes 6 keys: your PIN, plus any key in 2 shaded boxes that move every time. "
+                 "Unlocking takes 6 keys: your PIN, plus any key in the 2 boxes marked *, which move every time. "
                  "Typing caught on video won't unlock it again.",
                  touchPrefsGetPinFiller(), [](lv_event_t* e) {
                    if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
@@ -96724,7 +96724,7 @@ static void pinShowHint() {
 #if PIN_PAD == 2
   pinShowMsg(TR("Pick the numbers, or type the PIN"), false);
 #elif PIN_PAD == 0
-  if (s_pin_fill) pinShowMsg(TR("Type your PIN, with any key in the shaded boxes"), false);
+  if (s_pin_fill) pinShowMsg(TR("Type your PIN, with any key in the * boxes"), false);
   else pinShowMsg(pinPadShown() ? TR("Pick the numbers, or type the PIN") : TR("Type 4 numbers or letters"), false);
 #else
   pinShowMsg(TR("4 numbers or letters"), false);
@@ -96744,11 +96744,15 @@ static void pinRender() {
   for (int i = 0; i < s_pin_slots; ++i) {
     lv_obj_t* b = s_pin_box[i];
     if (!b) continue;
-    lv_obj_set_style_border_color(b, lv_color_hex(i == s_pin_pos ? COLOR_ACCENT : COLOR_BORDER), LV_PART_MAIN);
-    // A filler box: the accent at a fifth over the panel, which reads on both themes.
+    // A filler box: an accent border and an accent * until a key goes in (a faint tint
+    // was lost on a busy wallpaper). The box being typed in gets the thicker border.
     const bool filler = (s_pin_fill >> i) & 1;
-    lv_obj_set_style_bg_color(b, lv_color_hex(filler ? COLOR_ACCENT : COLOR_PANEL), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(b, filler ? LV_OPA_20 : LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_color(b, lv_color_hex(i == s_pin_pos || filler ? COLOR_ACCENT : COLOR_BORDER), LV_PART_MAIN);
+    lv_obj_set_style_border_width(b, i == s_pin_pos ? 4 : 2, LV_PART_MAIN);
+    if (lv_obj_t* any = lv_obj_get_child(b, 1)) {
+      if (filler && i >= s_pin_pos) lv_obj_clear_flag(any, LV_OBJ_FLAG_HIDDEN);
+      else                          lv_obj_add_flag(any, LV_OBJ_FLAG_HIDDEN);
+    }
     lv_obj_t* dot = lv_obj_get_child(b, 0);
     if (!dot) continue;
     if (i < s_pin_pos) lv_obj_clear_flag(dot, LV_OBJ_FLAG_HIDDEN);
@@ -97213,12 +97217,14 @@ static void pinPadOpen(PinMode mode, void (*done)(bool)) {
   const bool side = pad && sw > sh;
   const lv_coord_t col_w = side ? (lv_coord_t)(sw * 9 / 20) : sw;
   // Four boxes and their gaps inside the column, with a margin either side.
-  const lv_coord_t box_gap = SC(8);
-  lv_coord_t box_w = SC(30);
   s_pin_slots = pinFillersOn() ? TOUCH_PIN_LEN + kPinFillers : TOUCH_PIN_LEN;
   pinPickFillers();
   const int nb = s_pin_slots;
+  const lv_coord_t box_gap = nb > TOUCH_PIN_LEN ? SC(5) : SC(8);   // six boxes: closer together
+  lv_coord_t box_w = SC(30);
   if (nb * box_w + (nb - 1) * box_gap > col_w - 2 * SC(8)) box_w = (lv_coord_t)((col_w - 2 * SC(8) - (nb - 1) * box_gap) / nb);
+  // Narrow boxes stay boxes, not tall pills.
+  const lv_coord_t box_h = (lv_coord_t)LV_MIN(SC(38), box_w + SC(10));
   lv_obj_t* col = lv_obj_create(s_pin_root);
   lv_obj_remove_style_all(col);
   lv_obj_clear_flag(col, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
@@ -97248,7 +97254,7 @@ static void pinPadOpen(PinMode mode, void (*done)(bool)) {
     lv_obj_t* b = lv_obj_create(s_pin_row);
     lv_obj_remove_style_all(b);
     lv_obj_clear_flag(b, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(b, box_w, SC(38));
+    lv_obj_set_size(b, box_w, box_h);
     lv_obj_set_style_radius(b, SC(8), LV_PART_MAIN);
     lv_obj_set_style_bg_color(b, lv_color_hex(COLOR_PANEL), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(b, LV_OPA_COVER, LV_PART_MAIN);
@@ -97261,6 +97267,12 @@ static void pinPadOpen(PinMode mode, void (*done)(bool)) {
     lv_obj_set_style_bg_color(dot, lv_color_hex(COLOR_TEXT), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_center(dot);
+    lv_obj_t* any = lv_label_create(b);   // a filler box's mark until it's filled (pinRender)
+    lv_label_set_text(any, "*");
+    lv_obj_set_style_text_font(any, &g_font_semi_16, LV_PART_MAIN);
+    lv_obj_set_style_text_color(any, lv_color_hex(COLOR_ACCENT), LV_PART_MAIN);
+    lv_obj_center(any);
+    lv_obj_add_flag(any, LV_OBJ_FLAG_HIDDEN);
     s_pin_box[i] = b;
   }
   s_pin_msg = lv_label_create(col);
