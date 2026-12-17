@@ -25302,6 +25302,28 @@ static void buildLockPage() {
     setNote(c, "Asks for 4 numbers or letters to unlock, and locks whenever the screen goes off. "
                "If you forget it, the only way back in is to reset the device, which erases everything on it.", SET_TONE_WARN);
     s_pin_change_btn = setActionRow(c, LV_SYMBOL_EDIT, "Change PIN", nullptr, pinChangeCb);
+    setSwitchRow(c, "Scramble the keypad",
+#if PIN_PAD == 0
+                 "The keys in a new order each time, so a video of your taps doesn't show the PIN. "
+                 "Shows the keypad on screen too; the keyboard still works, but a video can see what you type.",
+#elif PIN_PAD == 2
+                 "The numbers in a new order each time, so a video of the cursor moving doesn't show the PIN.",
+#else
+                 "The keys in a new order each time, so a video of your taps doesn't show the PIN.",
+#endif
+                 touchPrefsGetPinScramble(), [](lv_event_t* e) {
+                   if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
+                   touchPrefsSetPinScramble(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+                 });
+#if PIN_PAD == 0
+    setSwitchRow(c, "Filler keys",
+                 "Unlocking takes 6 keys: your PIN, plus any key in 2 shaded boxes that move every time. "
+                 "Typing caught on video won't unlock it again.",
+                 touchPrefsGetPinFiller(), [](lv_event_t* e) {
+                   if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
+                   touchPrefsSetPinFiller(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+                 });
+#endif
     pinSettingsSync();
   }
 #endif
@@ -96638,15 +96660,29 @@ void UITask::lockscreenReveal() {
 #else
 #define PIN_PAD 0
 #endif
+// "Scramble the keypad" (Settings > Lock screen) puts the keys in a new random order
+// each time the pad opens and after every wrong PIN, so someone filming where the
+// fingers or the cursor go can't read the PIN from the positions. On a board that
+// types the PIN (PIN_PAD 0) it also shows the touch pad; the keyboard still works.
+#define PIN_PAD_CODE (PIN_PAD || CAP_TOUCH)
+static bool pinPadShown() { return PIN_PAD != 0 || (CAP_TOUCH && touchPrefsGetPinScramble()); }
 static lv_obj_t*   s_pin_title = nullptr;
 static lv_obj_t*   s_pin_msg   = nullptr;
 static lv_obj_t*   s_pin_row   = nullptr;     // the four boxes (shaken on a wrong PIN)
-static lv_obj_t*   s_pin_box[TOUCH_PIN_LEN] = {};
+// "Filler keys" (keyboard boards, unlocking only): the PIN goes in 4 of 6 boxes and any
+// key goes in the other 2, which are shaded and picked anew each time the screen opens
+// and after every wrong PIN. A typed string caught on video then has its real keys in
+// the wrong boxes next time, and nothing has to be remembered to refuse it.
+static constexpr int kPinFillers = 2;
+static lv_obj_t*   s_pin_box[TOUCH_PIN_LEN + kPinFillers] = {};
 static lv_obj_t*   s_pin_kp    = nullptr;     // the touch pad
 static lv_timer_t* s_pin_tick  = nullptr;     // counts down a wait after too many tries
 static char        s_pin_buf[TOUCH_PIN_LEN + 1] = "";
 static char        s_pin_new[TOUCH_PIN_LEN + 1] = "";
 static uint8_t     s_pin_n = 0, s_pin_step = 0, s_pin_fails = 0;
+static uint8_t     s_pin_pos = 0;                  // boxes filled, fillers included (= s_pin_n without them)
+static uint8_t     s_pin_slots = TOUCH_PIN_LEN;    // boxes on screen
+static uint8_t     s_pin_fill = 0;                 // bit i: box i takes any key
 static PinMode     s_pin_mode = PIN_UNLOCK;
 static uint32_t    s_pin_block_until = 0;     // millis() a wait ends (0 = none)
 static bool        s_pin_passed = false;      // just matched: let unlockScreen() through once
@@ -96659,6 +96695,19 @@ static uint8_t     s_pin_warn_sel = 0;       // which the keys are on (0 = Cance
 static bool        s_pin_warn_stack = false; // the answers stacked, I understand above Cancel
 
 static bool pinBlocked() { return s_pin_block_until && (int32_t)(millis() - s_pin_block_until) < 0; }
+static bool pinFillersOn() { return PIN_PAD == 0 && s_pin_mode == PIN_UNLOCK && touchPrefsGetPinFiller(); }
+// Which boxes take any key this time (the box count stays put for a screen's life).
+static void pinPickFillers() {
+  s_pin_fill = 0;
+  if (s_pin_slots <= TOUCH_PIN_LEN) return;
+  int left = s_pin_slots - TOUCH_PIN_LEN;
+  while (left > 0) {
+    const uint8_t bit = (uint8_t)(1u << (esp_random() % s_pin_slots));
+    if (s_pin_fill & bit) continue;
+    s_pin_fill |= bit;
+    --left;
+  }
+}
 // At boot: the tries so far, and a fresh wait if the last ones used up a round of
 // five (there is no clock to tell how much of the old wait already passed).
 static void pinRestoreFails() {
@@ -96675,7 +96724,8 @@ static void pinShowHint() {
 #if PIN_PAD == 2
   pinShowMsg(TR("Pick the numbers, or type the PIN"), false);
 #elif PIN_PAD == 0
-  pinShowMsg(TR("Type 4 numbers or letters"), false);
+  if (s_pin_fill) pinShowMsg(TR("Type your PIN, with any key in the shaded boxes"), false);
+  else pinShowMsg(pinPadShown() ? TR("Pick the numbers, or type the PIN") : TR("Type 4 numbers or letters"), false);
 #else
   pinShowMsg(TR("4 numbers or letters"), false);
 #endif
@@ -96691,17 +96741,21 @@ static void pinRender() {
     case PIN_REMOVE: t = TR("Current PIN"); break;
   }
   lv_label_set_text(s_pin_title, t);
-  for (int i = 0; i < TOUCH_PIN_LEN; ++i) {
+  for (int i = 0; i < s_pin_slots; ++i) {
     lv_obj_t* b = s_pin_box[i];
     if (!b) continue;
-    lv_obj_set_style_border_color(b, lv_color_hex(i == s_pin_n ? COLOR_ACCENT : COLOR_BORDER), LV_PART_MAIN);
+    lv_obj_set_style_border_color(b, lv_color_hex(i == s_pin_pos ? COLOR_ACCENT : COLOR_BORDER), LV_PART_MAIN);
+    // A filler box: the accent at a fifth over the panel, which reads on both themes.
+    const bool filler = (s_pin_fill >> i) & 1;
+    lv_obj_set_style_bg_color(b, lv_color_hex(filler ? COLOR_ACCENT : COLOR_PANEL), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(b, filler ? LV_OPA_20 : LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_t* dot = lv_obj_get_child(b, 0);
     if (!dot) continue;
-    if (i < s_pin_n) lv_obj_clear_flag(dot, LV_OBJ_FLAG_HIDDEN);
+    if (i < s_pin_pos) lv_obj_clear_flag(dot, LV_OBJ_FLAG_HIDDEN);
     else             lv_obj_add_flag(dot, LV_OBJ_FLAG_HIDDEN);
   }
 }
-static void pinClearEntry() { s_pin_n = 0; s_pin_buf[0] = '\0'; }
+static void pinClearEntry() { s_pin_n = 0; s_pin_pos = 0; s_pin_buf[0] = '\0'; }
 
 static void pinShakeExec(void* var, int32_t v) {
   lv_obj_set_style_translate_x(static_cast<lv_obj_t*>(var), (lv_coord_t)v, LV_PART_MAIN);
@@ -96750,6 +96804,8 @@ static void pinPadFinish(bool ok) {
   }
   s_pin_root = s_pin_title = s_pin_msg = s_pin_row = s_pin_kp = nullptr;
   for (lv_obj_t*& b : s_pin_box) b = nullptr;
+  s_pin_slots = TOUCH_PIN_LEN;
+  s_pin_fill = 0;
   s_pin_warn = s_pin_warn_btn[0] = s_pin_warn_btn[1] = nullptr;
   pinClearEntry();
   memset(s_pin_new, 0, sizeof s_pin_new);
@@ -96761,11 +96817,18 @@ static void pinPadFinish(bool ok) {
 }
 static void pinPadClose() { if (s_pin_root) pinPadFinish(false); }
 
+#if PIN_PAD_CODE
+static void pinPadReshuffle();   // a scrambled pad's next order (below, by the maps)
+#endif
 static void pinWrong() {
   if (s_pin_fails < 250) ++s_pin_fails;
   touchPrefsSetPinFails(s_pin_fails);
   pinClearEntry();
   pinShake();
+#if PIN_PAD_CODE
+  pinPadReshuffle();   // a new order for the next try
+#endif
+  pinPickFillers();    // and new filler boxes (pinRender, below or from the tick, shows them)
   if (s_pin_fails % 5 == 0) {
     // Every fifth miss waits: 30 s, then a minute, two, four (and four after that).
     uint32_t steps = (uint32_t)s_pin_fails / 5u - 1u;
@@ -96867,27 +96930,33 @@ static void pinPadKey(int c) {
   }
 #endif
   if (c == 8 || c == 127) {
-    if (s_pin_n == 0) {
+    if (s_pin_pos == 0) {
 #if PIN_KEYS
       pinPadFinish(false);   // nothing typed: Backspace goes back (the T-Deck has no Esc)
 #endif
       return;
     }
-    s_pin_buf[--s_pin_n] = '\0';
+    --s_pin_pos;
+    if (!((s_pin_fill >> s_pin_pos) & 1)) s_pin_buf[--s_pin_n] = '\0';   // a filler kept nothing
     pinRender();
     return;
   }
   if (pinBlocked()) return;
   if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
-  if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z')) || s_pin_n >= TOUCH_PIN_LEN) return;
-  if (s_pin_n == 0) pinShowHint();   // a fresh try clears the last message
-  s_pin_buf[s_pin_n++] = (char)c;
-  s_pin_buf[s_pin_n] = '\0';
+  if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z')) || s_pin_pos >= s_pin_slots) return;
+  if (s_pin_pos == 0) pinShowHint();   // a fresh try clears the last message
+  if ((s_pin_fill >> s_pin_pos) & 1) {
+    ++s_pin_pos;   // a filler box: any key, not kept
+  } else {
+    s_pin_buf[s_pin_n++] = (char)c;
+    s_pin_buf[s_pin_n] = '\0';
+    ++s_pin_pos;
+  }
   pinRender();
-  if (s_pin_n == TOUCH_PIN_LEN) pinSubmit();
+  if (s_pin_pos == s_pin_slots) pinSubmit();
 }
 
-#if PIN_PAD
+#if PIN_PAD_CODE
 // The pad: digits first, the letters behind "ABC" (the number pad has no letters and
 // an empty slot where "ABC" sits). "" ends a map.
 static const char* s_pin_map_digits[18];
@@ -96906,6 +96975,24 @@ static void pinPadMapsInit() {
 #if PIN_PAD == 2
   s_pin_map_digits[12] = " ";   // hidden below
 #endif
+  if (touchPrefsGetPinScramble()) {
+    // The ten digits and the 26 letters each over their own slots, in a random order
+    // (Fisher-Yates on the hardware RNG). A key's text is what it types, so the rest
+    // of the pad, and walking it with the arrows, works as before.
+    static const char* const kDigit[10] = { "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" };
+    static const char* const kLetter[26] = { "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+                                             "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z" };
+    static const uint8_t kDigitSlot[10] = { 0, 1, 2, 4, 5, 6, 8, 9, 10, 13 };
+    static const uint8_t kLetterSlot[26] = { 0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14,
+                                             16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28 };
+    uint8_t d[10], l[26];
+    for (int i = 0; i < 10; ++i) d[i] = (uint8_t)i;
+    for (int i = 0; i < 26; ++i) l[i] = (uint8_t)i;
+    for (int i = 9; i > 0; --i)  { const int j = (int)(esp_random() % (uint32_t)(i + 1)); const uint8_t t = d[i]; d[i] = d[j]; d[j] = t; }
+    for (int i = 25; i > 0; --i) { const int j = (int)(esp_random() % (uint32_t)(i + 1)); const uint8_t t = l[i]; l[i] = l[j]; l[j] = t; }
+    for (int i = 0; i < 10; ++i) s_pin_map_digits[kDigitSlot[i]] = kDigit[d[i]];
+    for (int i = 0; i < 26; ++i) s_pin_map_letters[kLetterSlot[i]] = kLetter[l[i]];
+  }
 }
 #if PIN_PAD == 2
 // The number pad by key. Buttons: 0-8 are 1-9, 9 the empty slot, 10 is 0, 11 is
@@ -96925,8 +97012,10 @@ static void pinNumSelect(int id) {
 }
 static void pinNumKey(int key) {
   if (key == LV_KEY_ENTER || key == '\r') {
-    if (s_pin_sel < 9)        pinPadKey('1' + s_pin_sel);
-    else if (s_pin_sel == 10) pinPadKey('0');
+    if (s_pin_sel < 9 || s_pin_sel == 10) {   // the key's own text: the digits may be scrambled
+      const char* t = s_pin_kp ? lv_btnmatrix_get_btn_text(s_pin_kp, s_pin_sel) : nullptr;
+      if (t && t[0] >= '0' && t[0] <= '9') pinPadKey((unsigned char)t[0]);
+    }
     else if (s_pin_sel == 11) pinPadKey(8);
     else if (s_pin_sel == 12) pinPadKey(27);
     return;
@@ -96959,6 +97048,11 @@ static void pinPadSetMap(lv_obj_t* m, const char** map) {
   lv_btnmatrix_set_btn_ctrl(m, 9, LV_BTNMATRIX_CTRL_HIDDEN);
   lv_btnmatrix_set_btn_ctrl(m, s_pin_sel, LV_BTNMATRIX_CTRL_CHECKED);
 #endif
+}
+static void pinPadReshuffle() {
+  if (!s_pin_kp || !touchPrefsGetPinScramble()) return;
+  pinPadMapsInit();
+  pinPadSetMap(s_pin_kp, s_pin_map_digits);
 }
 static void pinPadCb(lv_event_t* e) {
   if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
@@ -97115,13 +97209,16 @@ static void pinPadOpen(PinMode mode, void (*done)(bool)) {
   lv_obj_move_foreground(s_pin_root);
 
   // Landscape with a pad: the pad on the right, the rest on the left.
-  const bool pad = PIN_PAD != 0;
+  const bool pad = pinPadShown();
   const bool side = pad && sw > sh;
   const lv_coord_t col_w = side ? (lv_coord_t)(sw * 9 / 20) : sw;
   // Four boxes and their gaps inside the column, with a margin either side.
   const lv_coord_t box_gap = SC(8);
   lv_coord_t box_w = SC(30);
-  if (4 * box_w + 3 * box_gap > col_w - 2 * SC(8)) box_w = (lv_coord_t)((col_w - 2 * SC(8) - 3 * box_gap) / 4);
+  s_pin_slots = pinFillersOn() ? TOUCH_PIN_LEN + kPinFillers : TOUCH_PIN_LEN;
+  pinPickFillers();
+  const int nb = s_pin_slots;
+  if (nb * box_w + (nb - 1) * box_gap > col_w - 2 * SC(8)) box_w = (lv_coord_t)((col_w - 2 * SC(8) - (nb - 1) * box_gap) / nb);
   lv_obj_t* col = lv_obj_create(s_pin_root);
   lv_obj_remove_style_all(col);
   lv_obj_clear_flag(col, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
@@ -97147,7 +97244,7 @@ static void pinPadOpen(PinMode mode, void (*done)(bool)) {
   lv_obj_set_size(s_pin_row, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
   lv_obj_set_flex_flow(s_pin_row, LV_FLEX_FLOW_ROW);
   lv_obj_set_style_pad_column(s_pin_row, box_gap, LV_PART_MAIN);
-  for (int i = 0; i < TOUCH_PIN_LEN; ++i) {
+  for (int i = 0; i < s_pin_slots; ++i) {
     lv_obj_t* b = lv_obj_create(s_pin_row);
     lv_obj_remove_style_all(b);
     lv_obj_clear_flag(b, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
@@ -97172,61 +97269,64 @@ static void pinPadOpen(PinMode mode, void (*done)(bool)) {
   lv_obj_set_style_text_align(s_pin_msg, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
   lv_obj_set_style_text_font(s_pin_msg, &g_font_12, LV_PART_MAIN);
 
-#if PIN_PAD
-  pinPadMapsInit();
+#if PIN_PAD_CODE
+  if (pad) {
+    pinPadMapsInit();
 #if PIN_PAD == 2
-  s_pin_sel = 0;   // start on 1
+    s_pin_sel = 0;   // start on the top left key
 #endif
-  s_pin_kp = lv_btnmatrix_create(s_pin_root);
-  lv_obj_remove_style_all(s_pin_kp);
-  pinPadSetMap(s_pin_kp, s_pin_map_digits);
-  const lv_coord_t kp_w = side ? (lv_coord_t)(sw - col_w - SC(12)) : (lv_coord_t)LV_MIN(sw - 2 * SC(12), SC(300));
-  // Upright, the pad takes the height the column leaves (measured: the text can be big).
-  lv_obj_update_layout(col);
-  const lv_coord_t col_h = lv_obj_get_height(col);
-  lv_coord_t kp_h = side ? (lv_coord_t)(sh - 2 * SC(10))
-                         : (lv_coord_t)LV_MIN(SC(5 * 44), sh - col_h - 2 * SC(10) - SC(12));
-  if (kp_h < SC(5 * 26)) kp_h = SC(5 * 26);
-  lv_obj_set_size(s_pin_kp, kp_w, kp_h);
-  lv_obj_set_style_pad_all(s_pin_kp, 0, LV_PART_MAIN);
-  lv_obj_set_style_pad_row(s_pin_kp, SC(6), LV_PART_MAIN);
-  lv_obj_set_style_pad_column(s_pin_kp, SC(6), LV_PART_MAIN);
-  lv_obj_set_style_bg_color(s_pin_kp, lv_color_hex(COLOR_CONTROL), LV_PART_ITEMS);
-  lv_obj_set_style_bg_opa(s_pin_kp, LV_OPA_COVER, LV_PART_ITEMS);
-  lv_obj_set_style_bg_color(s_pin_kp, lv_color_hex(COLOR_CONTROL_PRESSED), LV_PART_ITEMS | LV_STATE_PRESSED);
-  lv_obj_set_style_radius(s_pin_kp, SC(10), LV_PART_ITEMS);
-  lv_obj_set_style_text_font(s_pin_kp, &g_font_semi_16, LV_PART_ITEMS);
-  lv_obj_set_style_text_color(s_pin_kp, lv_color_hex(COLOR_TEXT), LV_PART_ITEMS);
-  // The key the arrows are on (number pad): ringed in the accent and a shade lighter.
-  lv_obj_set_style_border_color(s_pin_kp, lv_color_hex(COLOR_ACCENT), LV_PART_ITEMS | LV_STATE_CHECKED);
-  lv_obj_set_style_border_width(s_pin_kp, 2, LV_PART_ITEMS | LV_STATE_CHECKED);
-  lv_obj_set_style_bg_color(s_pin_kp, lv_color_hex(COLOR_CONTROL_PRESSED), LV_PART_ITEMS | LV_STATE_CHECKED);
-  lv_obj_set_style_text_color(s_pin_kp, lv_color_hex(COLOR_TEXT), LV_PART_ITEMS | LV_STATE_CHECKED);
-  lv_obj_add_event_cb(s_pin_kp, pinPadCb, LV_EVENT_VALUE_CHANGED, nullptr);
-  if (side) {
-    lv_obj_align(col, LV_ALIGN_LEFT_MID, 0, 0);
-    lv_obj_align(s_pin_kp, LV_ALIGN_RIGHT_MID, -SC(8), 0);
-  } else {
-    // The column and the pad as one block, centred in the height.
-    const lv_coord_t top = (lv_coord_t)LV_MAX((int)SC(10), (sh - (col_h + SC(12) + kp_h)) / 2);
-    lv_obj_align(col, LV_ALIGN_TOP_MID, 0, top);
-    lv_obj_align(s_pin_kp, LV_ALIGN_TOP_MID, 0, (lv_coord_t)(top + col_h + SC(12)));
+    s_pin_kp = lv_btnmatrix_create(s_pin_root);
+    lv_obj_remove_style_all(s_pin_kp);
+    pinPadSetMap(s_pin_kp, s_pin_map_digits);
+    const lv_coord_t kp_w = side ? (lv_coord_t)(sw - col_w - SC(12)) : (lv_coord_t)LV_MIN(sw - 2 * SC(12), SC(300));
+    // Upright, the pad takes the height the column leaves (measured: the text can be big).
+    lv_obj_update_layout(col);
+    const lv_coord_t col_h = lv_obj_get_height(col);
+    lv_coord_t kp_h = side ? (lv_coord_t)(sh - 2 * SC(10))
+                           : (lv_coord_t)LV_MIN(SC(5 * 44), sh - col_h - 2 * SC(10) - SC(12));
+    if (kp_h < SC(5 * 26)) kp_h = SC(5 * 26);
+    lv_obj_set_size(s_pin_kp, kp_w, kp_h);
+    lv_obj_set_style_pad_all(s_pin_kp, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_row(s_pin_kp, SC(6), LV_PART_MAIN);
+    lv_obj_set_style_pad_column(s_pin_kp, SC(6), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_pin_kp, lv_color_hex(COLOR_CONTROL), LV_PART_ITEMS);
+    lv_obj_set_style_bg_opa(s_pin_kp, LV_OPA_COVER, LV_PART_ITEMS);
+    lv_obj_set_style_bg_color(s_pin_kp, lv_color_hex(COLOR_CONTROL_PRESSED), LV_PART_ITEMS | LV_STATE_PRESSED);
+    lv_obj_set_style_radius(s_pin_kp, SC(10), LV_PART_ITEMS);
+    lv_obj_set_style_text_font(s_pin_kp, &g_font_semi_16, LV_PART_ITEMS);
+    lv_obj_set_style_text_color(s_pin_kp, lv_color_hex(COLOR_TEXT), LV_PART_ITEMS);
+    // The key the arrows are on (number pad): ringed in the accent and a shade lighter.
+    lv_obj_set_style_border_color(s_pin_kp, lv_color_hex(COLOR_ACCENT), LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_obj_set_style_border_width(s_pin_kp, 2, LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_obj_set_style_bg_color(s_pin_kp, lv_color_hex(COLOR_CONTROL_PRESSED), LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_obj_set_style_text_color(s_pin_kp, lv_color_hex(COLOR_TEXT), LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_obj_add_event_cb(s_pin_kp, pinPadCb, LV_EVENT_VALUE_CHANGED, nullptr);
+    if (side) {
+      lv_obj_align(col, LV_ALIGN_LEFT_MID, 0, 0);
+      lv_obj_align(s_pin_kp, LV_ALIGN_RIGHT_MID, -SC(8), 0);
+    } else {
+      // The column and the pad as one block, centred in the height.
+      const lv_coord_t top = (lv_coord_t)LV_MAX((int)SC(10), (sh - (col_h + SC(12) + kp_h)) / 2);
+      lv_obj_align(col, LV_ALIGN_TOP_MID, 0, top);
+      lv_obj_align(s_pin_kp, LV_ALIGN_TOP_MID, 0, (lv_coord_t)(top + col_h + SC(12)));
+    }
+  } else
+#endif
+  {
+    lv_obj_align(col, LV_ALIGN_CENTER, 0, -SC(8));
+#if PIN_PAD == 0 && CAP_TOUCH
+    lv_obj_t* cb = lv_btn_create(s_pin_root);
+    styleButton(cb);
+    lv_obj_set_height(cb, SC(32));
+    lv_obj_set_width(cb, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_hor(cb, SC(16), LV_PART_MAIN);
+    lv_obj_add_event_cb(cb, pinCancelBtnCb, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t* cl = lv_label_create(cb);
+    lv_label_set_text(cl, TR("Cancel"));
+    lv_obj_center(cl);
+    lv_obj_align(cb, LV_ALIGN_BOTTOM_MID, 0, -SC(12));
+#endif
   }
-#else
-  lv_obj_align(col, LV_ALIGN_CENTER, 0, -SC(8));
-#if CAP_TOUCH
-  lv_obj_t* cb = lv_btn_create(s_pin_root);
-  styleButton(cb);
-  lv_obj_set_height(cb, SC(32));
-  lv_obj_set_width(cb, LV_SIZE_CONTENT);
-  lv_obj_set_style_pad_hor(cb, SC(16), LV_PART_MAIN);
-  lv_obj_add_event_cb(cb, pinCancelBtnCb, LV_EVENT_CLICKED, nullptr);
-  lv_obj_t* cl = lv_label_create(cb);
-  lv_label_set_text(cl, TR("Cancel"));
-  lv_obj_center(cl);
-  lv_obj_align(cb, LV_ALIGN_BOTTOM_MID, 0, -SC(12));
-#endif
-#endif
   if (pinBlocked()) {
     if (!s_pin_tick) s_pin_tick = lv_timer_create(pinTickCb, 500, nullptr);
     pinTickCb(nullptr);
