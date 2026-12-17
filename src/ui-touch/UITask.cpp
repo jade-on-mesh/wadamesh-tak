@@ -25317,7 +25317,7 @@ static void buildLockPage() {
                  });
 #if PIN_PAD == 0
     setSwitchRow(c, "Filler keys",
-                 "Unlocking takes 6 keys: your PIN, plus any key in the 2 boxes marked *, which move every time. "
+                 "Unlocking takes 6 keys: your PIN, plus any key in the 2 filled boxes marked *, which move every time. "
                  "Typing caught on video won't unlock it again.",
                  touchPrefsGetPinFiller(), [](lv_event_t* e) {
                    if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
@@ -96724,7 +96724,7 @@ static void pinShowHint() {
 #if PIN_PAD == 2
   pinShowMsg(TR("Pick the numbers, or type the PIN"), false);
 #elif PIN_PAD == 0
-  if (s_pin_fill) pinShowMsg(TR("Type your PIN, with any key in the * boxes"), false);
+  if (s_pin_fill) pinShowMsg(TR("Type your PIN, with any key in the filled * boxes"), false);
   else pinShowMsg(pinPadShown() ? TR("Pick the numbers, or type the PIN") : TR("Type 4 numbers or letters"), false);
 #else
   pinShowMsg(TR("4 numbers or letters"), false);
@@ -96744,17 +96744,21 @@ static void pinRender() {
   for (int i = 0; i < s_pin_slots; ++i) {
     lv_obj_t* b = s_pin_box[i];
     if (!b) continue;
-    // A filler box: an accent border and an accent * until a key goes in (a faint tint
-    // was lost on a busy wallpaper). The box being typed in gets the thicker border.
+    // A filler box: solid accent with a * until a key goes in (a faint tint was lost on
+    // a busy wallpaper). Its * and dot use the on-accent ink, which reads in both themes.
+    // The box being typed in gets the thicker border.
     const bool filler = (s_pin_fill >> i) & 1;
-    lv_obj_set_style_border_color(b, lv_color_hex(i == s_pin_pos || filler ? COLOR_ACCENT : COLOR_BORDER), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(b, lv_color_hex(filler ? COLOR_ACCENT : COLOR_PANEL), LV_PART_MAIN);
+    lv_obj_set_style_border_color(b, lv_color_hex(i == s_pin_pos ? (filler ? COLOR_TEXT : COLOR_ACCENT) : COLOR_BORDER), LV_PART_MAIN);
     lv_obj_set_style_border_width(b, i == s_pin_pos ? 4 : 2, LV_PART_MAIN);
     if (lv_obj_t* any = lv_obj_get_child(b, 1)) {
+      lv_obj_set_style_text_color(any, lv_color_hex(COLOR_ON_ACCENT), LV_PART_MAIN);
       if (filler && i >= s_pin_pos) lv_obj_clear_flag(any, LV_OBJ_FLAG_HIDDEN);
       else                          lv_obj_add_flag(any, LV_OBJ_FLAG_HIDDEN);
     }
     lv_obj_t* dot = lv_obj_get_child(b, 0);
     if (!dot) continue;
+    lv_obj_set_style_bg_color(dot, lv_color_hex(filler ? COLOR_ON_ACCENT : COLOR_TEXT), LV_PART_MAIN);
     if (i < s_pin_pos) lv_obj_clear_flag(dot, LV_OBJ_FLAG_HIDDEN);
     else             lv_obj_add_flag(dot, LV_OBJ_FLAG_HIDDEN);
   }
