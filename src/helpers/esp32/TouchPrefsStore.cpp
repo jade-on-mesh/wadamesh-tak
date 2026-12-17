@@ -2626,6 +2626,8 @@ void touchPrefsSetPinFails(uint8_t n) {
 }
 bool touchPrefsGetPinScramble() { if (!s_begun) touchPrefsBegin(); return s_prefs.getUChar("pin_scram", 0) != 0; }
 void touchPrefsSetPinScramble(bool on) { if (!s_begun) touchPrefsBegin(); prefsPutUChar("pin_scram", on ? 1 : 0); }
+bool touchPrefsGetPinFiller() { if (!s_begun) touchPrefsBegin(); return s_prefs.getUChar("pin_fill", 0) != 0; }
+void touchPrefsSetPinFiller(bool on) { if (!s_begun) touchPrefsBegin(); prefsPutUChar("pin_fill", on ? 1 : 0); }
 
 uint8_t touchPrefsGetScreensaverBatterySecs() {
   if (!s_begun) touchPrefsBegin();
