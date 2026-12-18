@@ -35475,7 +35475,7 @@ static bool     s_thumb_job_early   = false;   // ...of the thumbnail a photo se
 static bool     s_thumb_then_view   = false;   // ...and the viewer wants that same photo
 static uint32_t s_thumb_next_view   = 0;   // the viewer asked for another one meanwhile
 static char     s_thumb_next_title[48] = {0};
-static void voxShowStoredPhoto(uint32_t sid, const char* title);
+static bool voxShowStoredPhoto(uint32_t sid, const char* title);
 
 #if VOX_AV1_AVAILABLE
 // The last photo decoded (its thumbnail made, or viewed), kept decoded in
@@ -57528,7 +57528,7 @@ static void voxVoiceStop();
 static char     s_vox_pending_title[48] = "";   // its viewer title, "<sender>.vi1"
 
 // Decode a stored photo and open it in the viewer.
-static void voxShowStoredPhoto(uint32_t sid, const char* title);
+static bool voxShowStoredPhoto(uint32_t sid, const char* title);
 
 static void fmVoxPhotoStart(const char* name, const uint8_t* payload, size_t len);
 
@@ -57610,17 +57610,23 @@ static void bubblePhotoOpen(int idx) {
   char title[48];
   snprintf(title, sizeof title, "%s.vi1", sender[0] ? sender : "photo");
   if (VoxPhotos::status(env.sid) == VoxFetch::kComplete) {
-    if (!voice) {
-      voxShowStoredPhoto(env.sid, title);
-    } else if (s_vox_voice_sid == env.sid) {
-      voxVoiceStop();
-    } else {
-      voxVoiceStop();   // another clip: stop it, then this one starts on the next tap
-      const char* err = nullptr;
-      if (!voxVoicePlay(env.sid, &err)) g_lv.task->showAlert(TR(err), 2200);
+    // A photo whose stored copy was damaged is dropped by voxShowStoredPhoto; it
+    // is then no longer complete and is downloaded again, below.
+    const bool shown = voice || voxShowStoredPhoto(env.sid, title) ||
+                       VoxPhotos::status(env.sid) == VoxFetch::kComplete;
+    if (voice) {
+      if (s_vox_voice_sid == env.sid) {
+        voxVoiceStop();
+      } else {
+        voxVoiceStop();   // another clip: stop it, then this one starts on the next tap
+        const char* err = nullptr;
+        if (!voxVoicePlay(env.sid, &err)) g_lv.task->showAlert(TR(err), 2200);
+      }
     }
-    g_lv.dirty_timeline = true;
-    return;
+    if (shown) {
+      g_lv.dirty_timeline = true;
+      return;
+    }
   }
 
   // Who to ask: the DM thread's contact, or the channel post's author on that channel.
@@ -57637,22 +57643,34 @@ static void bubblePhotoOpen(int idx) {
   g_lv.dirty_timeline = true;
 }
 
-static void voxShowStoredPhoto(uint32_t sid, const char* title) {
+// False when the stored copy couldn't be read. A broken copy (missing, wrong size,
+// cut short) is dropped, so the photo shows as one to download again and a tap on
+// its bubble asks for it anew (bubblePhotoOpen does that at once).
+static bool voxShowStoredPhoto(uint32_t sid, const char* title) {
 #if VOX_AV1_AVAILABLE
   // Decoded a moment ago (its thumbnail, or viewed before): no need again. Not
   // while the viewer is waiting on a decode, which would open a second viewer.
-  if (!s_vox_poll_timer && voxLastShow(sid, title)) return;
+  if (!s_vox_poll_timer && voxLastShow(sid, title)) return true;
 #endif
   uint8_t* payload = nullptr;
   size_t len = 0;
   if (!VoxPhotos::load(sid, &payload, &len)) {
-    if (g_lv.task) g_lv.task->showAlert(TR("Couldn't read the photo"), 1800);
-    return;
+    const VoxPhotos::LoadError why = VoxPhotos::lastLoadError();
+    if (VoxPhotos::loadErrorIsBrokenCopy(why)) {
+      VoxPhotos::deletePhoto(sid);
+      if (g_lv.task) g_lv.task->showAlert(TR("The stored photo was damaged. Tap it to download it again."), 2600);
+    } else if (g_lv.task) {
+      g_lv.task->showAlert(why == VoxPhotos::kLoadNoMemory ? TR("Not enough memory to open the photo")
+                                                          : TR("Couldn't read the photo"), 2200);
+    }
+    g_lv.dirty_timeline = true;
+    return false;
   }
   s_vox_open_sid = sid;
   fmVoxPhotoStart(title, payload, len);
   s_vox_open_sid = 0;
   free(payload);
+  return true;
 }
 
 static void bubbleCoordTapCb(lv_event_t* e) {

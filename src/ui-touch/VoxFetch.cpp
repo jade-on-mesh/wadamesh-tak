@@ -155,7 +155,12 @@ bool VoxFetch::request(uint32_t sid) {
   Session* s = find(sid);
   if (!s) return false;
   s->last_touch = io_.nowMs();
-  if (s->st == kComplete || s->st == kRequesting || s->st == kReceiving) return true;
+  if (s->st == kRequesting || s->st == kReceiving) return true;
+  if (s->st == kComplete && !io_.hasPayload(sid)) {
+    io_.log("[VOX] stored copy gone: asking for it again");
+  } else if (s->st == kComplete) {
+    return true;
+  }
   if (io_.hasPayload(sid)) {
     s->st = kComplete;
     io_.changed(sid);
@@ -794,6 +799,9 @@ VoxFetch::Status VoxFetch::status(uint32_t sid, int* received, int* total) const
   if (total) *total = 0;
   if (!s) return io_.hasPayload(sid) ? kComplete : kUnknown;
   if (total) *total = s->total;
+  // Finished once, but the stored copy is gone (deleted from Photos, pruned for
+  // room, or found unreadable): it can be downloaded again, as before it came.
+  if (s->st == kComplete && !io_.hasPayload(sid)) return kRemote;
   if (received) *received = s->st == kComplete ? s->total : (s->storage ? s->asm_.received() : 0);
   return s->st;
 }

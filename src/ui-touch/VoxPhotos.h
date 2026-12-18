@@ -67,6 +67,12 @@ bool load(uint32_t sid, uint8_t** data, size_t* len);
 // A finished voice clip: its VE3 wire mode and codec frames; free with free().
 bool loadVoice(uint32_t sid, int* mode, uint8_t** frames, size_t* len);
 bool loadFile(uint32_t sid, bool voice, uint8_t** data, size_t* len);
+// Why the last load()/loadVoice()/loadFile() failed.
+enum LoadError : uint8_t { kLoadOk = 0, kLoadNoStore, kLoadMissing, kLoadBadSize, kLoadNoMemory, kLoadShortRead };
+LoadError lastLoadError();
+// The stored copy is there but can't be used (missing, wrong size, short read):
+// dropping it lets the chat download it again.
+inline bool loadErrorIsBrokenCopy(LoadError e) { return e == kLoadMissing || e == kLoadBadSize || e == kLoadShortRead; }
 // Bumped whenever any photo's status changes; the chat redraws on a change.
 uint32_t version();
 

@@ -958,17 +958,28 @@ bool loadVoice(uint32_t sid, int* mode, uint8_t** frames, size_t* len) {
   return true;
 }
 
+static LoadError g_load_err = kLoadOk;
+LoadError lastLoadError() { return g_load_err; }
+
+static bool loadFail(uint32_t sid, bool voice, LoadError e, const char* why, size_t n) {
+  g_load_err = e;
+  Serial.printf("[VOX] can't read %s %08lx: %s (%u bytes)\n", voice ? "voice" : "photo", (unsigned long)sid, why,
+                (unsigned)n);
+  return false;
+}
+
 bool loadFile(uint32_t sid, bool voice, uint8_t** data, size_t* len) {
-  if (!g_fs || !data || !len) return false;
+  g_load_err = kLoadOk;
+  if (!g_fs || !data || !len) return loadFail(sid, voice, kLoadNoStore, "no store", 0);
   File f = openVox(sid, voice ? 1 : 0);
-  if (!f) return false;
+  if (!f) return loadFail(sid, voice, kLoadMissing, "file missing", 0);
   const size_t n = f.size();
-  if (n < 2 || n > 64 * 1024) { f.close(); return false; }   // largest clip: 96 x 156 B
+  if (n < 2 || n > 64 * 1024) { f.close(); return loadFail(sid, voice, kLoadBadSize, "bad size", n); }   // largest: 255 x 156 B
   uint8_t* b = (uint8_t*)malloc(n);
-  if (!b) { f.close(); return false; }
+  if (!b) { f.close(); return loadFail(sid, voice, kLoadNoMemory, "no memory", n); }
   const size_t r = f.read(b, n);
   f.close();
-  if (r != n) { free(b); return false; }
+  if (r != n) { free(b); return loadFail(sid, voice, kLoadShortRead, "short read", r); }
   *data = b;
   *len = n;
   return true;
