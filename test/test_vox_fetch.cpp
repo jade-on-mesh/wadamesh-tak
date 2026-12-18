@@ -457,6 +457,24 @@ int main() {
     assert(f.status(kSid) == VoxFetch::kComplete && sim.raw_requests == 0);
   }
 
+  // 10b. Finished, then the stored copy goes (deleted, pruned, or found damaged):
+  //      it shows as one to download again and a request fetches it anew.
+  {
+    Sim sim; setup(sim, 2750);
+    VoxFetch f(sim); sim.fetch = &f;
+    f.onEnvelope(envFor(sim), sim.sender_pub, nullptr, -1, false);
+    assert(f.request(kSid));
+    sim.run(60000);
+    assert(gotIt(sim, f) && sim.raw_requests == 1);
+    sim.store.erase(kSid);
+    assert(f.status(kSid) == VoxFetch::kRemote);
+    assert(f.request(kSid));
+    assert(f.status(kSid) == VoxFetch::kRequesting);
+    sim.run(60000);
+    assert(gotIt(sim, f) && sim.raw_requests == 2);
+    printf("refetch after the copy went: %d requests\n", sim.raw_requests);
+  }
+
   // 11. More envelopes than sessions: idle ones are recycled, the transfer in
   //     progress is kept, and junk payloads are ignored.
   {
