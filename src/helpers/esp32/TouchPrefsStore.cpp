@@ -2505,6 +2505,10 @@ bool touchPrefsGetHideTakTexts() {
   return s_prefs.getUChar("hide_tak", 0) != 0;
 }
 void touchPrefsSetHideTakTexts(bool on) { if (!s_begun) touchPrefsBegin(); prefsPutUChar("hide_tak", on ? 1 : 0); }
+bool touchPrefsGetSmazRead() { if (!s_begun) touchPrefsBegin(); return s_prefs.getUChar("smaz_rx", 0) != 0; }
+void touchPrefsSetSmazRead(bool on) { if (!s_begun) touchPrefsBegin(); prefsPutUChar("smaz_rx", on ? 1 : 0); }
+bool touchPrefsGetSmazSend() { if (!s_begun) touchPrefsBegin(); return s_prefs.getUChar("smaz_tx", 0) != 0; }
+void touchPrefsSetSmazSend(bool on) { if (!s_begun) touchPrefsBegin(); prefsPutUChar("smaz_tx", on ? 1 : 0); }
 uint8_t touchPrefsGetP4KbLight(uint8_t def) {
   if (!s_begun) touchPrefsBegin();
   return s_prefs.getUChar("p4kb_light", def);
