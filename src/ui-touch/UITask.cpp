@@ -628,6 +628,13 @@ struct __attribute__((packed)) UiSegMsg {
   // the file instead. Our own direction of the same hazard IS handled: see the width
   // check in loadMsgsFromSegments, which refuses to append across widths.
   char         sender_ext[UITask::MAX_SENDER_NAME + 1 - k_ui_disk_sender_len];
+  // The route an incoming flood took (its repeater hashes), for the Info popup and
+  // the Ack line. Appended after sender_ext the same way: a 240-byte record reads it
+  // back as 0 (hop count only, as before), and an older firmware stops at 240.
+  // Without it, every message read back after a restart lost its route. Up to 32
+  // bytes: 32 hops of 1-byte hashes, 16 of 2 or 10 of 3, which covers real floods.
+  uint8_t      in_path_n;
+  uint8_t      in_path[32];
 };
 
 // Pin what an ALREADY-WRITTEN record's reader depends on. These are offsets, not the total
@@ -638,6 +645,8 @@ static_assert(sizeof(UiHistoryMsg) == 229, "v6 record layout changed — old blo
 static_assert(offsetof(UiSegMsg, seq) == 229, "seq moved — old segments would mis-read");
 static_assert(offsetof(UiSegMsg, sender_ext) == 233,
               "the appended tail must start where the old record ended, or old segments mis-read");
+static_assert(offsetof(UiSegMsg, in_path_n) == 240,
+              "the route must start where the 240-byte record ended, or old segments mis-read");
 } // namespace
 #endif
 
@@ -91471,6 +91480,12 @@ static void uiSegMarshal(const UITask::UIMessage& s, UiSegMsg* d) {
   strncpy(d->m.text, s.text, sizeof(d->m.text) - 1);
   d->m.text[sizeof(d->m.text) - 1] = '\0';
   d->seq = s.seq;
+  // Whole hops only: a route cut mid-hash would name a wrong repeater.
+  const uint8_t hsz = (uint8_t)((s.path_len >> 6) + 1);
+  uint8_t n = s.in_path_n < sizeof(d->in_path) ? s.in_path_n : (uint8_t)sizeof(d->in_path);
+  n = (uint8_t)(n - n % hsz);
+  d->in_path_n = n;
+  if (n) memcpy(d->in_path, s.in_path, n);
 }
 
 // Chunked record writer shared by append + compact: marshals through a small
@@ -91671,6 +91686,13 @@ static bool uiSegReadRec(File& f, uint16_t disk_sz, UITask::UIMessage* out, uint
   strncpy(out->text, rec.m.text, UITask::MAX_MSG_TEXT);
   out->text[UITask::MAX_MSG_TEXT] = '\0';
   out->seq = rec.seq;
+  {
+    uint8_t n = rec.in_path_n;
+    if (n > sizeof(rec.in_path)) n = (uint8_t)sizeof(rec.in_path);
+    if (n > (uint8_t)UITask::MAX_UI_PATH) n = (uint8_t)UITask::MAX_UI_PATH;
+    out->in_path_n = n;
+    if (n) memcpy(out->in_path, rec.in_path, n);
+  }
   *seq_out = rec.seq;
   return true;
 }
