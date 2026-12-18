@@ -595,6 +595,13 @@ bool    touchPrefsGetIgnoreTinyMsgs();
 void    touchPrefsSetIgnoreTinyMsgs(bool on);
 bool    touchPrefsGetHideTakTexts();
 void    touchPrefsSetHideTakTexts(bool on);
+// SMAZ, as MeshCore Open compresses messages ("s:" + base64). Both off by default:
+// reading changes how other people's text shows, and a sent one is unreadable on a
+// client without SMAZ.
+bool    touchPrefsGetSmazRead();
+void    touchPrefsSetSmazRead(bool on);
+bool    touchPrefsGetSmazSend();
+void    touchPrefsSetSmazSend(bool on);
 void    touchPrefsSetSoundMentions(bool on);
 bool    touchPrefsGetSoundDirect();            // direct/DM chime on/off, default true
 void    touchPrefsSetSoundDirect(bool on);

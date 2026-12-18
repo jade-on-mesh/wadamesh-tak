@@ -208,6 +208,7 @@ static void* wadaMp3Scratch() { return s_wada_mp3_scratch; }
 #include "VoxBrighten.h"      // ...and "Brighter voice": the 4-8 kHz band Codec2 leaves out
 #include "VoxMic.h"           // ...and recording them on boards with a microphone (T-Deck)
 #include "PublicMedia.h"       // ...and none of them on Public / #public unless switched on (emergencies)
+#include "SmazText.h"          // MeshCore Open's "s:" message compression (host-tested: test_smaz)
 #if CAP_CITY_LOCATOR
 #include "../helpers/CityLocator.h"   // host-tested: which city limits the GPS fix is inside
 // The city the last confirmed GPS fix is inside ("" = outside every place, or
@@ -21701,6 +21702,19 @@ static void buildRadioSettings() {
     setSwitchRow(c, "Hide MediaMesh and TAK texts",
                  "Apps like MeshCore Open TAK send photos, voice and team tracking as text. Messages between apps are dropped, and the rest become a short label such as Photo. A connected phone app still gets everything.",
                  touchPrefsGetHideTakTexts(), hideTakTextsChangedCb);
+    // SMAZ (MeshCore Open's message compression): both off by default.
+    setSwitchRow(c, "Read compressed messages",
+                 "MeshCore Open can send messages compressed, which show here as \"s:\" and a jumble of letters. This shows them as the words they are.",
+                 touchPrefsGetSmazRead(), [](lv_event_t* e) {
+                   if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
+                   touchPrefsSetSmazRead(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+                 });
+    setSwitchRow(c, "Send compressed messages",
+                 "Your messages go out shorter when that saves space, as MeshCore Open sends them. Apps and standalones without it see \"s:\" and a jumble of letters.",
+                 touchPrefsGetSmazSend(), [](lv_event_t* e) {
+                   if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
+                   touchPrefsSetSmazSend(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+                 });
   }
 
   // Position on request (#266): encrypted to the contact that asked, never broadcast.
@@ -93111,6 +93125,15 @@ static void stampSentTs(UITask::UIMessage* ring, int slot, uint32_t ts) {
   if (ring && slot >= 0 && ts > 1700000000 && ts < 2000000000) ring[slot].ts = ts;
 }
 
+// What goes on the air for a typed message: SMAZ-compressed as MeshCore Open sends it
+// when that is on (Settings > Radio & Mesh, off by default) and shorter, else the text
+// itself. Never for media, team or other texts between apps, which have their own form.
+static const char* smazWireText(const char* text, bool dm, char* buf, size_t cap) {
+  if (!touchPrefsGetSmazSend() || !text || !text[0]) return text;
+  if (PublicMedia::isMediaText(text) || taktext::classify(text, dm) != taktext::kNone) return text;
+  return SmazText::encodeIfSmaller(text, buf, cap) ? buf : text;
+}
+
 bool UITask::sendComposerToActiveThread(const char* override_text) {
   static uint32_t s_last_ui_tx_ts = 0;
   static uint8_t s_ui_tx_attempt = 4;
@@ -93170,8 +93193,10 @@ bool UITask::sendComposerToActiveThread(const char* override_text) {
     {
       MyMesh::TxChannelSlot tx_slot(the_mesh, slot);   // the slot's radio2 routing
       MyMesh::TxAnnounce announce(the_mesh, truncated);  // photos and voice: radio2 too
+      char smaz[MAX_TEXT_LEN + 1];
+      const char* wire = smazWireText(truncated, false, smaz, sizeof smaz);
       grp_sent = the_mesh.sendGroupMessage(ts, cd.channel, sender,
-                                           truncated, static_cast<int>(strlen(truncated)));
+                                           wire, static_cast<int>(strlen(wire)));
     }
     if (scope_pushed) the_mesh.popChannelScope();
     if (!grp_sent) {
@@ -93261,7 +93286,10 @@ bool UITask::sendComposerToActiveThread(const char* override_text) {
   if (recipient.type == ADV_TYPE_REPEATER && MyMesh::isRepeaterPingCmd(truncated)) {
     r = the_mesh.uiSendRepeaterDmPing(*by_pub, expected_ack, est_timeout);
   } else {
-    r = the_mesh.sendMessage(tx_recipient, ts, attempt, truncated, expected_ack, est_timeout);
+    // Repeaters and room servers read commands: only a chat contact gets SMAZ.
+    char smaz[MAX_TEXT_LEN + 1];
+    const char* wire = recipient.type == ADV_TYPE_CHAT ? smazWireText(truncated, true, smaz, sizeof smaz) : truncated;
+    r = the_mesh.sendMessage(tx_recipient, ts, attempt, wire, expected_ack, est_timeout);
     if (r != MSG_SEND_FAILED) noteDmCliSend(recipient);
   }
   {
@@ -98261,6 +98289,22 @@ void UITask::newMsgImpl(uint8_t path_len, const char* from_name, const char* tex
       : (channel
       ? (parsed_sender[0] ? parsed_sender : (from_name && from_name[0] ? from_name : "node"))
       : (from_name && from_name[0] ? from_name : "node"));
+  // A message MeshCore Open sent compressed ("s:" + base64 SMAZ): shown, searched for
+  // mentions and stored as its words (Settings > Radio & Mesh, off by default). Only
+  // this screen's copy: MyMesh already queued the wire text for a connected phone.
+  if (touchPrefsGetSmazRead() && body && body[0] == 's') {
+    static auto& plain = psramStatic<char[1024]>();   // allocated once, kept
+    static auto& full = psramStatic<char[MAX_SENDER_NAME + 3 + 1024]>();
+    if (SmazText::tryDecodePrefixed(body, plain, sizeof plain)) {
+      if (channel && !have_sender_override && parsed_sender[0]) {
+        snprintf(full, sizeof full, "%s: %s", parsed_sender, plain);
+        text = full;
+      } else {
+        text = plain;
+      }
+      body = plain;
+    }
+  }
 
   // MeshCore Open TAK and Wadamesh TAK carry media and tracking as ordinary texts
   // with machine-readable headers (Settings > Radio & Mesh, off by default). Only
