@@ -710,7 +710,8 @@
 // Sustained PCM output for media playback. This is deliberately independent
 // of storage: Lua app files may live on internal flash, SD, or SD_MMC.
 #if defined(HAS_TDECK_GT911) || defined(TLORA_PAGER) || \
-    defined(HAS_TDISPLAY_P4) || defined(HAS_TANMATSU) || defined(HAS_TDECK_MAX)
+    defined(HAS_TDISPLAY_P4) || defined(HAS_TANMATSU) || defined(HAS_TDECK_MAX) || \
+    defined(HAS_WIO_TRACKER_L2)
   #define CAP_AUDIO_STREAM 1
 #else
   #define CAP_AUDIO_STREAM 0
@@ -844,6 +845,18 @@
     #define CAP_LUA_AUDIO 1
   #else
     #define CAP_LUA_AUDIO 0
+  #endif
+#endif
+
+// wada.audio.play("http://...") (#823): an Icecast/Shoutcast MP3 stream over
+// Wi-Fi, through the same decoder and speaker path as a local .mp3.
+// Not on the Tanmatsu: the stream code is ~8 KB and its app sits ~10 KB under the
+// launcher's 3,276,800 B ceiling, past which it never starts.
+#ifndef CAP_LUA_AUDIO_STREAM
+  #if CAP_LUA_AUDIO && defined(ESP32) && defined(MULTI_TRANSPORT_COMPANION) && !defined(HAS_TANMATSU)
+    #define CAP_LUA_AUDIO_STREAM 1
+  #else
+    #define CAP_LUA_AUDIO_STREAM 0
   #endif
 #endif
 

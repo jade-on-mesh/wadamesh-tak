@@ -171,11 +171,18 @@ static void* wadaMp3Scratch() { return s_wada_mp3_scratch; }
 #include "LuaHost.h"          // Lua app host (LUA_APPS.md; Phase 0 spike gate)
 #include "LuaAppHost.h"       // sandboxed Lua apps (LUA_APPS.md Phase 1; self-gated on CAP_LUA_APPS)
 #include "StoreFilter.h"      // Store > Apps search + sort (#863)
+#include "StoreCategories.h"  // Store > Apps categories (#1006)
+// The category filter and headings. Not on the 2 MB V4, whose picker of three built-in
+// apps has no toolbar: its translation table leaves the names out (lang_reach.py), so
+// nothing here may reference them there (the i18n oracle fails the build if it does).
+#define STORE_CAT_UI (CAP_STORE_SEARCH && !(CAP_BUILTIN_LUA_APPS && !CAP_STORE_DOWNLOADS))
 
 #include "AppPage.h"          // shared full-screen app-page chrome (both of the above use it)
 #include "ReaderContent.h"    // host-tested HTML text extraction + local/network link resolution
 #include "ChannelSenderSplit.h"  // host-tested "SenderName: body" split for channel/room posts
 #include "BlankMessage.h"        // host-tested: a whitespace-only draft is not sent
+#include "IcyStream.h"           // host-tested: internet radio URL/header/playlist/metadata parsing (#823)
+#include <new>
 #include "TakTexts.h"            // host-tested MeshCore Open TAK / MediaMesh text rules
 #include "ReactionCodec.h"       // host-tested emoji reactions from MeshCore Open / One (#791)
 #include "ReplyQuote.h"          // host-tested reply-quote rules (#641)
@@ -6751,7 +6758,7 @@ static lv_obj_t* s_wifi_sheet        = nullptr;  // join / details / hidden over
 // pointers live outside CAP_KEYPAD_NAV; only the keypad navigation code uses them.
 static lv_obj_t* s_nav_store_list       = nullptr;
 static lv_obj_t* s_nav_store_tabs[3]    = { nullptr, nullptr, nullptr };
-static lv_obj_t* s_nav_store_tools[2]   = { nullptr, nullptr };   // Apps tab search field + sort button
+static lv_obj_t* s_nav_store_tools[3]   = { nullptr, nullptr, nullptr };   // Apps tab search field, category, sort
 static lv_obj_t* s_nav_store_active_tab = nullptr;
 static lv_obj_t* s_nav_store_first      = nullptr;
 static lv_obj_t* s_nav_store_top_row    = nullptr;
@@ -13533,6 +13540,15 @@ static void threadSheetResetPathDo() {
 static void threadSheetResetPathCb(lv_event_t* e) {
   if (lv_event_get_code(e) == LV_EVENT_CLICKED) threadSheetResetPathDo();
 }
+static void openPathEditor(const uint8_t pub_key[32]);   // with the nickname editor below
+static void threadSheetSetPathDo() {
+  if (!g_lv.task) return;
+  const int idx = s_channel_long_idx;
+  closeChannelLongSheet();
+  uint8_t pub[32];
+  if (g_lv.task->getThreadContactPub(idx, pub)) openPathEditor(pub);
+  else g_lv.task->showAlert(TR("No contact for thread"), 1200);
+}
 
 // Chat-icon chooser (channels and direct chats): tap picks an emoji for the
 // conversation's avatar via the emoji sheet in pick mode; long-press puts the
@@ -13643,6 +13659,7 @@ static void openThreadActionSheet(int thread_idx, const char* name, bool is_chan
         items[n++] = { LV_SYMBOL_LOOP, TR("Join w/ password"), threadSheetRoomJoinDo, false };
       }
       items[n++] = { LV_SYMBOL_LOOP, TR("Reset path"), threadSheetResetPathDo, false };
+      items[n++] = { LV_SYMBOL_EDIT, TR("Set path"), threadSheetSetPathDo, false };
     }
     items[n++] = { LV_SYMBOL_CLOSE, TR("Blocked users"), channelLongSheetBlockedDo, false };
     items[n++] = { LV_SYMBOL_IMAGE, TR("Chat icon"), threadSheetIconDo, false };
@@ -17276,6 +17293,38 @@ static const char* discSortOptName(uint8_t m) {
   }
   return "?";
 }
+// ---- Discovered-list type filter (#59) ----------------------------------------
+// All / Repeaters / Rooms / Peers / Sensors, in the order the Contacts filter lists
+// its types. Session-only, like the sort above.
+enum DiscFilterMode : uint8_t {
+  DISC_FILTER_ALL       = 0,
+  DISC_FILTER_REPEATERS = 1,
+  DISC_FILTER_ROOMS     = 2,
+  DISC_FILTER_PEERS     = 3,
+  DISC_FILTER_SENSORS   = 4,
+  DISC_FILTER_COUNT     = 5,
+};
+static uint8_t g_disc_filter = DISC_FILTER_ALL;
+static const char* discFilterOptName(uint8_t f) {
+  switch (f) {
+    case DISC_FILTER_ALL:       return "All";
+    case DISC_FILTER_REPEATERS: return "Repeaters";
+    case DISC_FILTER_ROOMS:     return "Rooms";
+    case DISC_FILTER_PEERS:     return "Peers";
+    case DISC_FILTER_SENSORS:   return "Sensors";
+  }
+  return "?";
+}
+// True if an advert of this type passes the current Discovered type filter.
+static bool discFilterMatches(uint8_t adv_type) {
+  switch (g_disc_filter) {
+    case DISC_FILTER_REPEATERS: return adv_type == ADV_TYPE_REPEATER;
+    case DISC_FILTER_ROOMS:     return adv_type == ADV_TYPE_ROOM;
+    case DISC_FILTER_PEERS:     return adv_type == ADV_TYPE_CHAT;
+    case DISC_FILTER_SENSORS:   return adv_type == ADV_TYPE_SENSOR;
+  }
+  return true;
+}
 // True if discovered entry ia sorts before ib for the current mode + direction.
 // `prim` < 0 = a before b in the mode's natural order; g_disc_sort_desc flips it.
 static bool discSortBefore(int ia, int ib, double self_lat, double self_lon) {
@@ -17309,6 +17358,7 @@ static bool discSortBefore(int ia, int ib, double self_lat, double self_lon) {
   return prim < 0;
 }
 static void openDiscSortSheetCb(lv_event_t* e);   // sort button -> sheet (defined with the Contacts sheets)
+static void openDiscFilterSheetCb(lv_event_t* e); // type-filter chip -> sheet (defined next to it)
 
 static void discoveredAddCb(lv_event_t* e) {
   if (lv_event_get_code(e) != LV_EVENT_CLICKED || !g_lv.task) return;
@@ -17524,13 +17574,36 @@ static void openDiscoveredModalCb(lv_event_t* e) {
     }
   }
 
+  // Type-filter chip (#59), styled as the Contacts one. It sits in the body, not in
+  // the header: the header already holds up to four buttons beside the title.
+  {
+    lv_obj_t* c = lv_btn_create(body);
+    lv_obj_set_height(c, SC(22));
+    lv_obj_set_width(c, LV_SIZE_CONTENT);
+    lv_obj_set_pos(c, 2, y);
+    lv_obj_set_style_radius(c, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(c, SC(8), LV_PART_MAIN);
+    lv_obj_set_style_pad_ver(c, 0, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(c, lv_color_hex(COLOR_RAISED), LV_PART_MAIN);
+    lv_obj_set_style_text_color(c, lv_color_hex(COLOR_TEXT), LV_PART_MAIN);
+    lv_obj_add_event_cb(c, openDiscFilterSheetCb, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t* cl = lv_label_create(c);
+    lv_label_set_text_fmt(cl, "%s %s", LV_SYMBOL_DOWN, TR(discFilterOptName(g_disc_filter)));
+    lv_obj_set_style_text_font(cl, &g_font_semi_12, LV_PART_MAIN);
+    lv_obj_center(cl);
+    y += SC(22) + SC(6);
+  }
+
   // Collect the not-yet-contact discovered slots, then sort by the selected mode.
   const double disc_self_lat = g_lv.task ? g_lv.task->getNodeLat() : 0.0;
   const double disc_self_lon = g_lv.task ? g_lv.task->getNodeLon() : 0.0;
   int order[DISCOVERED_MAX];
   int n = 0;
+  int n_any = 0;   // before the type filter: tells an empty list from an empty filter result
   for (int i = 0; i < DISCOVERED_MAX; ++i) {
     if (!(s_discovered[i].used && !s_discovered[i].in_contacts)) continue;
+    ++n_any;
+    if (!discFilterMatches(s_discovered[i].ci.type)) continue;
     // Distance sort needs a location — exclude entries with none from the results.
     if (g_disc_sort == DISC_SORT_DISTANCE &&
         s_discovered[i].ci.gps_lat == 0 && s_discovered[i].ci.gps_lon == 0) continue;
@@ -17602,6 +17675,10 @@ static void openDiscoveredModalCb(lv_event_t* e) {
     lv_obj_set_pos(empty, 2, y + 8);
     lv_obj_set_style_text_color(empty, lv_color_hex(COLOR_SUB), LV_PART_MAIN);
     lv_obj_set_style_text_font(empty, &g_font_12, LV_PART_MAIN);
+    if (n_any > 0 && g_disc_filter != DISC_FILTER_ALL) {
+      lv_label_set_text(empty, TR("No discovered nodes of this type."));
+      return;
+    }
     lv_label_set_text(empty,
       TR("No discovered nodes yet.\n\n"
       "Anything heard over the air that isn't in your contacts will show up "
@@ -18802,6 +18879,12 @@ static void clampDropdownListCb(lv_event_t* e) {
   const lv_coord_t y1 = lv_obj_get_y(list);
   if (y1 < bar)            lv_obj_set_y(list, bar);                 // opened up into the status bar
   else if (y1 + h > ver)   lv_obj_set_y(list, ver - h);            // hangs off the bottom edge
+  // The list is as wide as its longest option, from the button's left edge: a narrow
+  // button mid-row (the Store's category filter) would run it off the right side.
+  const lv_coord_t hor = lv_disp_get_hor_res(nullptr);
+  if (lv_obj_get_width(list) > hor) lv_obj_set_width(list, hor);
+  const lv_coord_t w = lv_obj_get_width(list);
+  if (lv_obj_get_x(list) + w > hor) lv_obj_set_x(list, hor - w);
 }
 
 // The standard dropdown look + behaviour, in one call (the settings pages spell the same
@@ -19014,12 +19097,138 @@ static void tdmaxAntRow(lv_obj_t* c) {
 }
 #endif
 #if defined(HELTEC_LORA_V4_TFT)
-// Heltec V4.3 high-gain FEM LNA (~17 dB external receive amp). Persists + applies live.
-static void radioFemLnaToggleCb(lv_event_t* e) {
-  if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
-  const bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
-  touchPrefsSetFemLna(on);
-  board.setFemLnaEnable(on);
+// ---- Heltec V4.3 / V4-R8 FEM LNA: Off, On or Automatic (asked for by jedrasiu) ----------
+// Automatic follows Meshtastic's (firmware PR 12380). The LNA helps where the receiver's own
+// noise is what limits it, and does nothing where noise from outside does: then it lifts the
+// noise as much as the signal. So the noise floor is read with the LNA on and off, and what
+// the floor rises by less than the LNA's gain is gain that reaches a signal:
+//   benefit = gain - (floor_on - floor_off)
+// On at a mean of 2 dB or more, off at 1 dB or less (in between it stays as it is), and off
+// above 8 dB, which no real front end gives: a strong signal is squeezing both readings.
+// One pair every 90 s (20 s for the first three after a start), the mean of the last five
+// decides, and the decision is kept for the next start.
+// Each reading is the core's own noise floor: resetAGC() restarts it, and it then averages 64
+// samples taken only while no packet is arriving. Nothing here touches the radio's SPI, and
+// resetAGC() refuses while a packet is coming in. The FEM pins only move between
+// transmissions (HeltecV4Board::setFemLnaEnable).
+static constexpr int kLnaGainDb = 23;    // the KCT8103L's receive gain, as Meshtastic uses it
+static uint8_t  s_lna_mode  = 0;         // 0 off, 1 on, 2 automatic
+static bool     s_lna_on    = false;     // what the FEM is set to now
+static int8_t   s_lna_ben[5];
+static uint8_t  s_lna_nben  = 0, s_lna_iben = 0;
+static int      s_lna_mean  = -99;       // the last mean benefit in dB; -99 = none yet
+static uint8_t  s_lna_phase = 0;         // 0 waiting, 1 first floor, 2 restart for the second, 3 second floor, 4 re-read the kept state
+static uint32_t s_lna_t = 0, s_lna_next = 0;
+static int16_t  s_lna_fa    = 0;
+static bool     s_lna_a_on  = false;
+static int8_t   s_lna_saved = -1;        // the decision last written to prefs
+
+static void femLnaSet(bool on) { s_lna_on = on; board.setFemLnaEnable(on); }
+// Mode from Settings or at boot. A change of the LNA's state also re-reads the noise floor:
+// the core only accepts samples up to 14 dB above the floor it has, so after the LNA comes on
+// the old, lower floor would never rise to the new one by itself.
+static void femLnaApplyMode(uint8_t mode, bool boot) {
+  if (!board.femLnaControllable()) return;
+  s_lna_mode = mode > 2 ? 1 : mode;
+  s_lna_nben = s_lna_iben = 0;
+  s_lna_mean = -99;
+  bool on = s_lna_mode == 1;
+  if (s_lna_mode == 2) {
+    uint8_t v = 1;   // no decision yet: start with it on, as the V4-R8 ships
+    if (touchPrefsGetBlob("lna_auto", &v, 1) != 1) v = 1;
+    on = v != 0;
+    s_lna_saved = (int8_t)(on ? 1 : 0);
+    s_lna_next = millis() + 20000;
+  }
+  const bool changed = boot || on != s_lna_on;
+  femLnaSet(on);
+  s_lna_phase = (!boot && changed) ? 4 : 0;
+  s_lna_t = millis();
+}
+static void femLnaAutoTick(uint32_t now) {
+  if (!board.femLnaControllable()) return;
+  const int nf = radio_driver.getNoiseFloor();
+  switch (s_lna_phase) {
+    case 0: {
+      if (s_lna_mode != 2 || (int32_t)(now - s_lna_next) < 0) return;
+      if (!radio_driver.isInRecvMode() || the_mesh.isRadioReceiving()) { s_lna_next = now + 2000; return; }
+      radio_driver.resetAGC();
+      if (radio_driver.getNoiseFloor() != 0) { s_lna_next = now + 2000; return; }   // refused: a packet came in
+      s_lna_a_on = s_lna_on;
+      s_lna_t = now;
+      s_lna_phase = 1;
+      return;
+    }
+    case 1:
+      if (nf != 0) {
+        s_lna_fa = (int16_t)nf;
+        femLnaSet(!s_lna_a_on);
+        s_lna_t = now;
+        s_lna_phase = 2;
+      } else if (now - s_lna_t > 5000) {   // no floor (busy sending, or a packet stream): later
+        s_lna_phase = 0;
+        s_lna_next = now + 30000;
+      }
+      return;
+    case 2:
+      radio_driver.resetAGC();
+      if (radio_driver.getNoiseFloor() == 0) { s_lna_t = now; s_lna_phase = 3; }
+      else if (now - s_lna_t > 3000) { femLnaSet(s_lna_a_on); s_lna_t = now; s_lna_phase = 4; s_lna_next = now + 30000; }
+      return;
+    case 3: {
+      if (nf == 0) {
+        if (now - s_lna_t > 5000) { femLnaSet(s_lna_a_on); s_lna_t = now; s_lna_phase = 4; s_lna_next = now + 30000; }
+        return;
+      }
+      const int on_f  = s_lna_a_on ? s_lna_fa : nf;
+      const int off_f = s_lna_a_on ? nf : s_lna_fa;
+      int ben = kLnaGainDb - (on_f - off_f);
+      if (ben > 40) ben = 40;
+      if (ben < -40) ben = -40;
+      s_lna_ben[s_lna_iben] = (int8_t)ben;
+      s_lna_iben = (uint8_t)((s_lna_iben + 1) % 5);
+      if (s_lna_nben < 5) s_lna_nben++;
+      int sum = 0;
+      for (uint8_t i = 0; i < s_lna_nben; ++i) sum += s_lna_ben[i];
+      const int mean10 = sum * 10 / s_lna_nben;   // tenths of a dB: the thresholds are not rounded
+      s_lna_mean = (mean10 >= 0 ? mean10 + 5 : mean10 - 5) / 10;   // rounded, for Settings
+      bool want = s_lna_a_on;   // the band between the thresholds keeps what it had
+      if (s_lna_nben >= 3) {
+        if (mean10 > 80)       want = false;
+        else if (mean10 >= 20) want = true;
+        else if (mean10 <= 10) want = false;
+      }
+      Serial.printf("[LNA] floor on %d off %d, benefit %d dB, mean %d.%d of %u -> %s\n",
+                    on_f, off_f, ben, mean10 / 10, abs(mean10 % 10), (unsigned)s_lna_nben, want ? "on" : "off");
+      const bool reread = want != !s_lna_a_on;   // the floor just read belongs to the other state
+      femLnaSet(want);
+      if (s_lna_saved != (int8_t)(want ? 1 : 0)) {
+        const uint8_t v = want ? 1 : 0;
+        touchPrefsSetBlob("lna_auto", &v, 1);   // only when the decision changes
+        s_lna_saved = (int8_t)v;
+      }
+      s_lna_next = now + (s_lna_nben < 3 ? 20000u : 90000u);
+      s_lna_t = now;
+      s_lna_phase = reread ? 4 : 0;
+      return;
+    }
+    case 4:   // the LNA changed: restart the floor so it reads the state that is kept
+      if (!radio_driver.isInRecvMode() || the_mesh.isRadioReceiving()) {
+        if (now - s_lna_t > 10000) s_lna_phase = 0;
+        return;
+      }
+      radio_driver.resetAGC();
+      if (radio_driver.getNoiseFloor() == 0 || now - s_lna_t > 10000) s_lna_phase = 0;
+      return;
+  }
+}
+static void radioFemLnaModeCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  const int mode = setChoiceIndex(e);
+  if (mode < 0 || mode > 2) return;
+  touchPrefsSetFemLnaMode((uint8_t)mode);
+  femLnaApplyMode((uint8_t)mode, false);
+  setChoicePick(lv_obj_get_parent(lv_event_get_current_target(e)), mode);
 }
 #endif
 // Buffered LoRa receive (experimental): a drain task lifts each packet out of the
@@ -19408,9 +19617,16 @@ static void buildRadioSettings() {
 #if defined(HELTEC_LORA_V4_TFT)
     // Heltec V4.3 only: the FEM's ~17 dB receive amplifier, separate from the SX1262's own
     // small boosted gain. Hidden on the V4.2, which has no switchable LNA.
-    if (board.femLnaControllable())
-      setSwitchRow(c, "High-gain receiver (FEM LNA)", "~17 dB amp for quiet/remote areas; turn off in noisy spots.",
-                   touchPrefsGetFemLna(), radioFemLnaToggleCb);
+    if (board.femLnaControllable()) {
+      const char* modes[] = { TR("Off"), TR("On"), TR("Automatic") };
+      char help[200];
+      if (s_lna_mode == 2 && s_lna_mean != -99)
+        snprintf(help, sizeof help, TR("Automatic is %s now: it adds %d dB here."),
+                 s_lna_on ? TR("on") : TR("off"), s_lna_mean);
+      else
+        snprintf(help, sizeof help, "%s", TR("Helps in quiet places, not in noisy ones. Automatic measures every few minutes which this is."));
+      setChoiceRow(c, "High-gain receiver (FEM LNA)", help, modes, 3, touchPrefsGetFemLnaMode(), radioFemLnaModeCb);
+    }
 #endif
     setSwitchRow(c, "Buffered receive (experimental)", "Reads packets on a background task so a busy screen can't drop them.",
                  touchPrefsGetRxQueue(), radioRxQueueToggleCb);
@@ -21565,6 +21781,7 @@ static void navPosPickCb(lv_event_t* e) {
 
 static void displayBrightnessRow(lv_obj_t* card);   // defined with the Control Center brightness
 
+static void screenFlashRows(lv_obj_t* card);   // Screen flash settings, with the flash below
 static void buildDisplayPage() {
   // The screen: how bright it is and how long it stays lit.
   {
@@ -21711,6 +21928,9 @@ static void buildDisplayPage() {
 #endif
                                                 glanceWhenLockedToggleCb);
     setSwitchEnable(g_set_modal.glance_locked_sw, glance_on);
+#endif
+#if !CAP_EPAPER
+    screenFlashRows(c);
 #endif
   }
 
@@ -22569,6 +22789,14 @@ static void buildLockPage() {
                                  false,
 #endif
                                  lockOnScreenOffToggleCb);
+#endif
+#if defined(ESP32) && !defined(HAS_CROWPANEL_35) && !defined(HAS_CROWPANEL_50) && !defined(HAS_CROWPANEL_P4_101)   // no unlock control there
+    // Start locked (#1010): a reset pressed in a pocket otherwise comes back unlocked.
+    setSwitchRow(c, "Lock at startup", "Starts locked after a reset or power-on.",
+                 touchPrefsGetLockOnBoot(), [](lv_event_t* e) {
+                   if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
+                   touchPrefsSetLockOnBoot(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+                 });
 #endif
 #if CAP_LOCK_SCREEN
     // Up to two unread conversations show on the lock screen: with their last message, or only who wrote.
@@ -25387,6 +25615,17 @@ static void actionSheetResetPathCb(lv_event_t* e) {
   }
 }
 
+// "Set path": route this contact through repeaters chosen by hand (#1000).
+static void openPathEditor(const uint8_t pub_key[32]);
+static void actionSheetSetPathCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED || !g_lv.task) return;
+  ContactInfo c;
+  bool ok = the_mesh.getContactByIdx(s_action_sheet_mesh_idx, c);
+  closeActionSheet();
+  if (!ok) { g_lv.task->showAlert(TR("Contact gone"), 1200); return; }
+  openPathEditor(c.id.pub_key);
+}
+
 // Hand this contact to whoever is in direct range: re-broadcast its advert as a
 // zero-hop packet. No refreshContactsList() — unlike Reset path / Delete this
 // does not touch the contact table, it only puts a packet on the air.
@@ -27265,6 +27504,7 @@ static void openContactActionSheet(uint32_t mesh_idx, bool is_repeater, const ch
   }
 #endif
   mk_btn(TR(LV_SYMBOL_LOOP  "  Reset path"), actionSheetResetPathCb, 0);
+  mk_btn(TR(LV_SYMBOL_EDIT  "  Set path"), actionSheetSetPathCb, 0);
   // Share this contact with nodes in direct range (#321). Contacts-screen
   // action; the map-marker sheet stays compact.
   if (!from_map)
@@ -31698,6 +31938,99 @@ static void fmTextPrompt(const char* title, const char* initial, void (*cb)(cons
   useChainedFont(lo);
 
   if (g_lv.keyboard) kbMirrorBind(s_fm_prompt_ta);
+}
+
+// ----- contact path editor (Contact options / chat sheet > Set path) -----
+// A path is the repeater hashes in order, hex, one per hop: "a1,3f,7c". Every hop
+// is 1 to 3 bytes wide and all hops the same width (the packed length byte holds
+// one size). Empty = flood, the same as Reset path.
+static void contactPathText(const ContactInfo& c, char* out, size_t cap) {
+  out[0] = 0;
+  if (c.out_path_len == OUT_PATH_UNKNOWN) return;
+  const uint8_t hops = (uint8_t)(c.out_path_len & 0x3F);
+  const uint8_t sz = (uint8_t)(((c.out_path_len >> 6) & 0x03) + 1);
+  size_t n = 0;
+  for (uint8_t h = 0; h < hops && (size_t)(h + 1) * sz <= sizeof c.out_path; h++) {
+    if (h && n + 1 < cap) out[n++] = ',';
+    for (uint8_t b = 0; b < sz && n + 2 < cap; b++) n += (size_t)snprintf(out + n, cap - n, "%02x", c.out_path[h * sz + b]);
+  }
+  out[n < cap ? n : cap - 1] = 0;
+}
+static int pathHexNibble(char ch) {
+  if (ch >= '0' && ch <= '9') return ch - '0';
+  if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+  if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+  return -1;
+}
+// False on a bad hop (odd or mixed widths, wider than 3 bytes, not hex) or too many.
+static bool contactPathParse(const char* text, uint8_t* out, size_t cap, uint8_t& path_len) {
+  uint8_t hops = 0, sz = 0;
+  size_t bytes = 0;
+  const char* p = text;
+  while (*p) {
+    while (*p == ',' || *p == ' ') p++;
+    if (!*p) break;
+    const char* s = p;
+    while (*p && *p != ',' && *p != ' ') p++;
+    const size_t len = (size_t)(p - s);
+    if (len < 2 || len > 6 || (len & 1)) return false;
+    const uint8_t w = (uint8_t)(len / 2);
+    if (sz && w != sz) return false;
+    sz = w;
+    if (hops >= 63 || bytes + w > cap) return false;
+    for (size_t i = 0; i < len; i += 2) {
+      const int hi = pathHexNibble(s[i]), lo = pathHexNibble(s[i + 1]);
+      if (hi < 0 || lo < 0) return false;
+      out[bytes++] = (uint8_t)((hi << 4) | lo);
+    }
+    hops++;
+  }
+  path_len = hops ? (uint8_t)(hops | ((sz - 1) << 6)) : 0;
+  return hops > 0;
+}
+static uint8_t s_path_edit_key[32];
+static bool    s_path_edit_live = false;
+static char    s_path_edit_init[200];   // the text it opened with: OK on it unchanged does nothing
+static void pathEditApply(const char* text) {
+  if (!s_path_edit_live || !g_lv.task) return;
+  s_path_edit_live = false;
+  if (strcmp(text ? text : "", s_path_edit_init) == 0) return;   // a direct contact stays direct
+  bool blank = true;
+  for (const char* q = text ? text : ""; *q; q++) if (*q != ' ' && *q != ',') { blank = false; break; }
+  if (blank) {
+    const bool ok = the_mesh.uiResetContactPath(s_path_edit_key);
+    g_lv.task->showAlert(ok ? TR("Path reset") : TR("Path reset failed"), ok ? 1000 : 1200);
+    if (ok) refreshContactsList();
+    return;
+  }
+  uint8_t path[MAX_PATH_SIZE];
+  uint8_t plen = 0;
+  if (!contactPathParse(text, path, sizeof path, plen)) {
+    g_lv.task->showAlert(TR("Invalid path. Use hex hops like a1,3f,7c"), 2200);
+    return;
+  }
+  const bool ok = the_mesh.uiSetContactPath(s_path_edit_key, path, plen);
+  g_lv.task->showAlert(ok ? TR("Path set") : TR("Path set failed"), ok ? 1000 : 1200);
+  if (ok) refreshContactsList();
+}
+static void openPathEditor(const uint8_t pub_key[32]) {
+  ContactInfo c;
+  const int idx = the_mesh.uiContactIdxByPubKey(pub_key);
+  if (idx < 0 || !the_mesh.getContactByIdx((uint32_t)idx, c)) {
+    if (g_lv.task) g_lv.task->showAlert(TR("Contact gone"), 1200);
+    return;
+  }
+  memcpy(s_path_edit_key, c.id.pub_key, sizeof s_path_edit_key);
+  char cur[200];
+  contactPathText(c, cur, sizeof cur);
+  snprintf(s_path_edit_init, sizeof s_path_edit_init, "%s", cur);
+  fmTextPrompt(TR("Path (hex hops, empty = flood)"), cur, pathEditApply, 191);
+  s_path_edit_live = true;
+  s_fm_prompt_allow_empty = true;   // clear the text and press OK: back to flood
+  if (s_fm_prompt_ta) {
+    lv_textarea_set_accepted_chars(s_fm_prompt_ta, "0123456789abcdefABCDEF, ");
+    taSetPlaceholder(s_fm_prompt_ta, "a1,3f,7c");
+  }
 }
 
 // ----- contact nickname editor (Contact options > Nickname) -----
@@ -39067,6 +39400,22 @@ static void openDiscSortSheet(){
   fixedActionPaginate(card, 2, lv_obj_get_child_cnt(card));
 }
 static void openDiscSortSheetCb(lv_event_t* e){ if(lv_event_get_code(e)==LV_EVENT_CLICKED) openDiscSortSheet(); }
+// ---- Discovered list type-filter sheet (#59), same shell as the sort sheet ----
+static void discFilterOptCb(lv_event_t* e){
+  if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
+  g_disc_filter=(uint8_t)(uintptr_t)lv_event_get_user_data(e);
+  ctSortSheetClose();
+  closeSettingsModal();
+  lv_event_t synth{}; synth.code=LV_EVENT_CLICKED;
+  openDiscoveredModalCb(&synth);   // rebuild the Discovered list with the new filter
+}
+static void openDiscFilterSheet(){
+  lv_obj_t* card = ctOpenOptionSheet("Filter");
+  for(int i=0;i<DISC_FILTER_COUNT;++i)
+    ctSheetOption(card, discFilterOptName((uint8_t)i), discFilterOptCb, i, (uint8_t)i==g_disc_filter);
+  fixedActionPaginate(card, 2, lv_obj_get_child_cnt(card));
+}
+static void openDiscFilterSheetCb(lv_event_t* e){ if(lv_event_get_code(e)==LV_EVENT_CLICKED) openDiscFilterSheet(); }
 static void openContactsFilterSheet(){
   for(int i=0;i<CONTACTS_SORT_COUNT;++i) s_ct_sort_btns[i]=nullptr;     // the sort sheet's buttons are gone now
   lv_obj_t* card = ctOpenOptionSheet("Filter");
@@ -40130,7 +40479,8 @@ void    luaHostAppPath(char* out, size_t cap, const char* rel);
 // firmware ignores a field it does not know (a second name in `requires` would have
 // unhidden Wardrive on the 2 MB V4).
 struct LuaCatApp  { char id[20]; char name[28]; char ver[12]; char desc[72]; char requires_cap[16]; char radio[8];
-                    char released[11]; };   // "YYYY-MM-DD" the current ver shipped; empty = sorts last
+                    char released[11];      // "YYYY-MM-DD" the current ver shipped; empty = sorts last
+                    uint8_t cat, sub; };    // storecat:: indices of "cat"/"sub" (#1006); unknown = kOther
 // `icon` is the manifest's optional icon NAME (not a glyph): the device's JSON
 // scanner only reads quoted strings, and a name is reviewable in a store
 // submission where a raw private-use codepoint would not be. Mapped to a glyph
@@ -43757,6 +44107,7 @@ static bool s_map_fav_only       = false;  // when true, only favourite contacts
 // Contact names beside the dots once zoomed in (#934): without a touchscreen a bare dot
 // can't be tapped to see who it is. Saved as "map_names" (absent = on).
 static bool s_map_marker_names   = true;
+static bool s_map_fx_on          = true;   // Map options > Traffic animations (marshalserna)
 constexpr uint8_t k_map_names_min_zoom = 15;
 
 // Apply the coords/tile-line visibility flags to the two corner labels. Safe to
@@ -44198,6 +44549,7 @@ static void mapFxDeletedCb(lv_event_t* e) {
 // when there are none. `kind` OUT runs it the other way, from us. `route` picks the colour
 // of overheard traffic, the same one for the same route.
 static void mapPulseRun(const MapPulsePt* stops, int n, MapPulseKind kind, uint32_t route = 0) {
+  if (!s_map_fx_on) return;   // switched off in Map options
   if (s_ui_muted || !s_map_pan_layer || !s_map_pulse_have_centre || !g_lv.task) return;
   if (g_lv.task->isScreenOff() || getActiveTab() != MAP_TAB_INDEX) return;
   if (!s_map_pulses) s_map_pulses = (MapPulse*)psAlloc(sizeof(MapPulse) * k_map_pulse_max);
@@ -45093,6 +45445,23 @@ static void mapOptNamesCb(lv_event_t* e) {
   renderMapMarkers();
 }
 
+#if CAP_MAP_PULSES
+// "Traffic animations": off stops the pulses along routes and the rings, and clears any
+// that are running now.
+static void mapOptFxCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
+  s_map_fx_on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+#if defined(ESP32)
+  const uint8_t v = s_map_fx_on ? 1 : 0;
+  touchPrefsSetBlob("map_fx", &v, 1);
+#endif
+  if (s_map_fx_on) return;
+  if (s_map_pulses) for (int i = 0; i < k_map_pulse_max; ++i) s_map_pulses[i].on = false;
+  if (s_map_fx_timer) lv_timer_pause(s_map_fx_timer);
+  if (s_map_fx) { lv_obj_invalidate(s_map_fx); lv_obj_add_flag(s_map_fx, LV_OBJ_FLAG_HIDDEN); }
+}
+#endif
+
 static void mapZoomControlsApply();   // fwd (defined near the map build) — reposition zoom controls
 // Map zoom-control style toggle (map options popup): ON = +/- buttons, OFF = slider.
 static void mapOptZoomButtonsCb(lv_event_t* e) {
@@ -45615,6 +45984,9 @@ static void openMapOptionControls(MapOptionsView view) {
   if (view != MapOptionsView::Tiles) {
     struct { const char* label; bool state; lv_event_cb_t cb; } rows[] = {
       { "Show link lines",     s_map_show_links,    mapOptLinesCb      },
+#if CAP_MAP_PULSES
+      { "Traffic animations",  s_map_fx_on,         mapOptFxCb         },
+#endif
       { "Show coordinates",    s_map_show_coords,   mapOptCoordsCb     },
       { "Show tile z/x/y",     s_map_show_tilexyz,  mapOptTileXYZCb    },
       { "Show contacts",       s_map_show_contacts, mapOptContactsCb   },
@@ -60222,8 +60594,8 @@ static bool m9HandleNavKey(int key) {
         // Already on the map: toggle pan mode (arrows pan, Map/Back exits).
         s_m9_map_pan = !s_m9_map_pan;
         s_m9_pan_gap_hinted = false;   // fresh session: the Wi-Fi-off gap hint may fire once
-        if (g_lv.task) g_lv.task->showAlert(s_m9_map_pan ? TR("Map pan: arrows pan, Back exits")
-                                                         : TR("Map pan off"), 1200);
+        if (g_lv.task) g_lv.task->showAlert(s_m9_map_pan ? TR("Map pan: arrows pan, I and O zoom, Back exits")
+                                                         : TR("Map pan off"), 1600);
       } else {
         s_m9_map_pan = false;   // fresh entry always starts in nav mode
         // Blocker check before destroying the page — see M9_KEY_LEFT_MESSAGE.
@@ -60364,6 +60736,9 @@ static bool m9HandleArrowKey(int key, lv_obj_t* ta) {
         case M9_KEY_DOWN:  mapNudge(1); break;
         case M9_KEY_LEFT:  mapNudge(2); break;
         case M9_KEY_RIGHT: mapNudge(3); break;
+        // Zoom from the keyboard (leetnightshade): the zoom control is a touch slider.
+        case 'i': case 'I': case '+': case '=': mapZoomStep(true);  break;
+        case 'o': case 'O': case '-':           mapZoomStep(false); break;
         default: return false;
       }
 #if defined(ESP32) && defined(MULTI_TRANSPORT_COMPANION)
@@ -63145,6 +63520,27 @@ static void powerOffNow() {
   gpio_hold_en((gpio_num_t)PIN_TFT_LEDA_CTL);
   gpio_deep_sleep_hold_en();                      // released in HeltecV4Board::begin on wake
 #endif
+#if defined(HAS_TDECK_MAX)
+  // The Max is not the Pro: its peripheral power enables live behind the
+  // XL9555, which stays powered in deep sleep and keeps its output latches.
+  // The generic deep-sleep path above therefore leaves the SX1262 in RX (its
+  // rail is still HIGH), the GPS rail up if it was enabled, and the speaker
+  // amp/frontlight/keyboard light latched on. Park them here. The wake below
+  // is a full reboot, and TDeckMaxBoard::begin() re-applies the XL9555 boot
+  // state (LoRa on, GPS off, amp off) and releases the NSS hold before the
+  // radio is re-initialised.
+  radio_driver.powerOff();
+  board.gpsPowerOff();
+  board.setAmpEnabled(false);
+  display.turnOff();
+#if defined(HAS_PAGER_KEYBOARD)
+  pagerKeyboardSetBacklight(0);
+#endif
+  // Keep the radio deselected through deep sleep. P_LORA_NSS is an RTC GPIO
+  // on the ESP32-S3; TDeckMaxBoard::begin() releases the hold on wake.
+  digitalWrite(P_LORA_NSS, HIGH);
+  rtc_gpio_hold_en((gpio_num_t)P_LORA_NSS);
+#endif
 #if defined(PIN_USER_BTN)
   const gpio_num_t wake = (gpio_num_t)PIN_USER_BTN;   // GPIO0, trackball click, active-low
   // CRITICAL: the trackball button is held HIGH by a pull-up while idle and
@@ -63822,6 +64218,128 @@ static void displayBrightnessRow(lv_obj_t* card) {
 #else
   (void)card;
 #endif
+}
+
+// ---- Screen flash on a new message (asked for by oversight8488) --------------------------
+// For a device kept silent: the whole screen flashes a colour once, twice or three times, at
+// a chosen speed and, where the backlight can be set, at full brightness. A dark screen is lit
+// for the flash and goes dark again after it, its lock untouched. The flash is a plain object
+// on lv_layer_sys, shown and hidden by one timer: no animation to outlive its object.
+static const uint32_t kFlashColors[] = { 0xFFFFFF, 0xFF3030, 0xFFB000, 0x30FF60, 0x00E5FF, 0x3060FF, 0xFF40FF };
+static constexpr int  kFlashColorN = (int)(sizeof kFlashColors / sizeof kFlashColors[0]);
+struct ScreenFlashCfg { uint8_t count, color, speed, full; };   // the blob "sflash"
+static ScreenFlashCfg s_sflash = { 0, 0, 1, 1 };                 // off by default; white, normal, full
+static lv_obj_t*   s_sflash_obj = nullptr;
+static lv_timer_t* s_sflash_tmr = nullptr;
+static uint8_t     s_sflash_step = 0, s_sflash_steps = 0;
+static bool        s_sflash_lit_dark = false;                   // the flash lit a dark screen
+static int         s_sflash_saved_bright = -1;
+
+static void setCpuForScreen(bool screen_on);   // with the screen on/off code below
+static void screenFlashLoad() {
+  ScreenFlashCfg c = s_sflash;
+  if (touchPrefsGetBlob("sflash", (uint8_t*)&c, sizeof c) == sizeof c) s_sflash = c;
+  if (s_sflash.count > 3) s_sflash.count = 0;
+  if (s_sflash.color >= kFlashColorN) s_sflash.color = 0;
+  if (s_sflash.speed > 2) s_sflash.speed = 1;
+}
+static void screenFlashSave() { touchPrefsSetBlob("sflash", (const uint8_t*)&s_sflash, sizeof s_sflash); }
+static bool screenFlashCanBrighten() {
+#if defined(HAS_CC_BRIGHTNESS)
+  return true;
+#else
+  return false;
+#endif
+}
+static void screenFlashEnd() {
+  if (s_sflash_tmr) { lv_timer_del(s_sflash_tmr); s_sflash_tmr = nullptr; }
+  if (s_sflash_obj) { lv_obj_del_async(s_sflash_obj); s_sflash_obj = nullptr; }
+#if defined(HAS_CC_BRIGHTNESS)
+  if (s_sflash_saved_bright >= 0) applyBrightness((uint8_t)s_sflash_saved_bright);
+#endif
+  s_sflash_saved_bright = -1;
+  // Dark again only if nothing else woke it meanwhile (a touch, a key, the glance card).
+  if (s_sflash_lit_dark && g_lv.task && g_lv.task->isScreenOff()) {
+    touchScreenBacklight(false);
+    setCpuForScreen(false);
+  }
+  s_sflash_lit_dark = false;
+}
+static void screenFlashTick(lv_timer_t*) {
+  if (!s_sflash_obj || ++s_sflash_step >= s_sflash_steps) { screenFlashEnd(); return; }
+  if (s_sflash_step & 1) lv_obj_add_flag(s_sflash_obj, LV_OBJ_FLAG_HIDDEN);
+  else                   lv_obj_clear_flag(s_sflash_obj, LV_OBJ_FLAG_HIDDEN);
+}
+// count 0 = the setting's own count; the preview passes at least one.
+static void screenFlashStart(uint8_t count) {
+  if (CAP_EPAPER || !g_lv.task || s_sflash_obj) return;   // e-paper cannot flash; one at a time
+  if (!count) count = s_sflash.count;
+  if (!count) return;
+  lv_obj_t* o = lv_obj_create(lv_layer_sys());
+  lv_obj_remove_style_all(o);
+  lv_obj_clear_flag(o, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(o, LV_OBJ_FLAG_IGNORE_LAYOUT);
+  lv_obj_set_pos(o, 0, 0);
+  lv_obj_set_size(o, lv_disp_get_hor_res(nullptr), lv_disp_get_ver_res(nullptr));
+  lv_obj_set_style_bg_color(o, lv_color_hex(kFlashColors[s_sflash.color]), LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(o, LV_OPA_COVER, LV_PART_MAIN);
+  s_sflash_obj = o;
+  lv_refr_now(nullptr);   // painted before the backlight comes on
+  s_sflash_lit_dark = g_lv.task->isScreenOff();
+  if (s_sflash_lit_dark) {
+    setCpuForScreen(true);
+    touchScreenBacklight(true);
+  }
+#if defined(HAS_CC_BRIGHTNESS)
+  if (s_sflash.full) { s_sflash_saved_bright = s_brightness_pct; applyBrightness(100); }
+#endif
+  static const uint16_t kHalfMs[3] = { 450, 250, 120 };   // slow, normal, fast: each on and each off
+  s_sflash_step = 0;
+  s_sflash_steps = (uint8_t)(count * 2 - 1);              // on, off, on ... ending on
+  s_sflash_tmr = lv_timer_create(screenFlashTick, kHalfMs[s_sflash.speed], nullptr);
+}
+static void sflashCountCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  const int i = setChoiceIndex(e);
+  if (i < 0 || i > 3) return;
+  s_sflash.count = (uint8_t)i;
+  screenFlashSave();
+  setChoicePick(lv_obj_get_parent(lv_event_get_current_target(e)), i);
+}
+static void sflashColorCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  const uint32_t col = (uint32_t)(uintptr_t)lv_event_get_user_data(e);
+  for (int i = 0; i < kFlashColorN; ++i) if (kFlashColors[i] == col) s_sflash.color = (uint8_t)i;
+  screenFlashSave();
+  setSwatchPick(lv_event_get_current_target(e));
+}
+static void sflashSpeedCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  const int i = setChoiceIndex(e);
+  if (i < 0 || i > 2) return;
+  s_sflash.speed = (uint8_t)i;
+  screenFlashSave();
+  setChoicePick(lv_obj_get_parent(lv_event_get_current_target(e)), i);
+}
+static void sflashFullCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
+  s_sflash.full = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED) ? 1 : 0;
+  screenFlashSave();
+}
+static void sflashTryCb(lv_event_t* e) {
+  if (lv_event_get_code(e) == LV_EVENT_CLICKED) screenFlashStart(s_sflash.count ? 0 : 2);
+}
+static void screenFlashRows(lv_obj_t* c) {
+  const char* counts[] = { TR("Off"), TR("Once"), TR("Twice"), TR("Three times") };
+  setChoiceRow(c, "Screen flash", "Flashes the screen when a message arrives, for a device kept silent.",
+               counts, 4, s_sflash.count, sflashCountCb);
+  setSwatchRow(c, "Flash colour", kFlashColors, kFlashColorN, kFlashColors[s_sflash.color], sflashColorCb);
+  const char* speeds[] = { TR("Slow"), TR("Normal"), TR("Fast") };
+  setChoiceRow(c, "Flash speed", nullptr, speeds, 3, s_sflash.speed, sflashSpeedCb);
+  if (screenFlashCanBrighten())
+    setSwitchRow(c, "Full brightness", "Flashes at full brightness, whatever the screen is set to.",
+                 s_sflash.full != 0, sflashFullCb);
+  setButton(c, UI_ICON_EYE, "Try the flash", sflashTryCb);
 }
 #if defined(HAS_CC_KBD_BACKLIGHT)
 static void ccKbdBlCb(lv_event_t* e) {
@@ -64751,6 +65269,11 @@ static lv_obj_t*   s_luastore_search_ta = nullptr;
 static lv_obj_t*   s_luastore_sort_lbl = nullptr;
 static lv_timer_t* s_luastore_search_timer = nullptr; // one-shot debounce of the field
 static bool        s_luastore_reset_scroll = false;   // query/sort changed: next rebuild starts at the top
+// Category filter (#1006): storecat::kAll or a kCats index. Cleared with the query
+// when the Store closes, so a reopened Store never looks like it lost apps.
+static uint8_t     s_luastore_cat = storecat::kAll;
+static lv_obj_t*   s_luastore_cat_dd = nullptr;
+static bool        s_luastore_refilter = false;       // Clear changed the category: rebuild even if the query did not
 static lv_coord_t  s_luastore_list_y = 0, s_luastore_list_h = 0, s_luastore_tools_dy = 0;
 
 static void luaStoreRebuildList();        // fwd
@@ -64760,8 +65283,10 @@ static void closeLuaStorePage() {
   if (s_luastore_poll) { lv_timer_del(s_luastore_poll); s_luastore_poll = nullptr; }
   if (s_luastore_search_timer) { lv_timer_del(s_luastore_search_timer); s_luastore_search_timer = nullptr; }
   if (s_luastore_search_ta && s_kb_bind_ta == s_luastore_search_ta) hideKb();   // unbind before it is freed
-  s_luastore_search_ta = s_luastore_sort_lbl = s_luastore_tools = nullptr;
+  s_luastore_search_ta = s_luastore_sort_lbl = s_luastore_tools = s_luastore_cat_dd = nullptr;
   s_luastore_query[0] = 0;
+  s_luastore_cat = storecat::kAll;
+  s_luastore_refilter = false;
   s_luastore_reset_scroll = false;
   s_luastore_list = nullptr;
   s_luastore_tabbtn[0] = s_luastore_tabbtn[1] = s_luastore_tabbtn[2] = nullptr;
@@ -64786,7 +65311,7 @@ static void luaStoreParseCatalog() {
     if (!ob) break;
     const char* cb = strchr(ob, '}');
     if (!cb) break;
-    char obj[512];
+    char obj[640];   // the widest catalog row is ~520 B with its indentation (#1006)
     size_t n = (size_t)(cb - ob + 1);
     if (n >= sizeof obj) n = sizeof obj - 1;
     memcpy(obj, ob, n);
@@ -64799,6 +65324,13 @@ static void luaStoreParseCatalog() {
       if (!luaJsonField(obj, "requires", c.requires_cap, sizeof c.requires_cap)) c.requires_cap[0] = 0;
       if (!luaJsonField(obj, "radio", c.radio, sizeof c.radio)) c.radio[0] = 0;
       if (!luaJsonField(obj, "released", c.released, sizeof c.released)) c.released[0] = 0;
+#if STORE_CAT_UI
+      char cs[16];
+      c.cat = storecat::catIndex(luaJsonField(obj, "cat", cs, sizeof cs) ? cs : "");
+      c.sub = storecat::subIndex(c.cat, luaJsonField(obj, "sub", cs, sizeof cs) ? cs : "");
+#else
+      c.cat = c.sub = 0;
+#endif
       s_lua_cat_n++;
     }
     p = cb + 1;
@@ -65196,7 +65728,8 @@ static void luaStoreSortBtnCb(lv_event_t* e) {
 static void luaStoreApplyQuery() {
   char q[sizeof s_luastore_query];
   storefilter::trimQuery(q, sizeof q, s_luastore_search_ta ? lv_textarea_get_text(s_luastore_search_ta) : "");
-  if (strcmp(q, s_luastore_query) == 0) return;
+  if (strcmp(q, s_luastore_query) == 0 && !s_luastore_refilter) return;
+  s_luastore_refilter = false;
   memcpy(s_luastore_query, q, sizeof q);
   s_luastore_reset_scroll = true;
   luaStoreRebuildList();
@@ -65220,10 +65753,35 @@ static void luaStoreSearchChangedCb(lv_event_t* e) {
   if (lv_event_get_code(e) == LV_EVENT_READY) { luaStoreSearchSchedule(1); return; }   // Enter: now
   luaStoreSearchSchedule(CAP_EPAPER ? 600 : 250);
 }
+static void luaStoreCatSetLabel() {
+#if STORE_CAT_UI
+  if (!s_luastore_cat_dd) return;
+  // set_text keeps the pointer: both are static strings (TR returns the loaded table's).
+  lv_dropdown_set_text(s_luastore_cat_dd, s_luastore_cat == storecat::kAll
+      ? TR("All") : TR(storecat::catShortName(s_luastore_cat)));
+#endif
+}
+static void luaStoreCatChangedCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
+  const uint16_t sel = lv_dropdown_get_selected(lv_event_get_target(e));
+  const uint8_t cat = sel == 0 || sel > storecat::kCatCount ? storecat::kAll : (uint8_t)(sel - 1);
+  if (cat == s_luastore_cat) return;
+  s_luastore_cat = cat;
+  luaStoreCatSetLabel();
+  s_luastore_reset_scroll = true;
+  luaStoreRebuildList();   // the dropdown lives in the toolbar, outside the list being rebuilt
+}
 // The empty state's Clear sits inside the list, so the rebuild it causes is
 // deferred rather than run inside the button's own click.
+// It clears the search and the category filter.
 static void luaStoreSearchClearCb(lv_event_t* e) {
   if (lv_event_get_code(e) != LV_EVENT_CLICKED || !s_luastore_search_ta) return;
+  if (s_luastore_cat != storecat::kAll) {
+    s_luastore_cat = storecat::kAll;
+    if (s_luastore_cat_dd) lv_dropdown_set_selected(s_luastore_cat_dd, 0);
+    luaStoreCatSetLabel();
+    s_luastore_refilter = true;
+  }
   lv_textarea_set_text(s_luastore_search_ta, "");
   luaStoreSearchSchedule(1);
 }
@@ -65334,7 +65892,7 @@ static void luaStoreRebuildList() {
 
   auto section = [&](const char* txt) {
     lv_obj_t* l = lv_label_create(s_luastore_list);
-    char up[40];
+    char up[96];   // room for a translated category name in Cyrillic or Greek
     snprintf(up, sizeof up, "%s", txt);
     for (char* q = up; *q; ++q) if (*q >= 'a' && *q <= 'z') *q -= 32;   // small-caps header
     lv_label_set_text(l, up);
@@ -65599,6 +66157,12 @@ static void luaStoreRebuildList() {
   // order: the button callbacks carry the catalog index, and the update count
   // and re-parse rely on that order.
   const char* q = s_luastore_query;
+  // Category filter and headings (#1006): with the toolbar only, since without it
+  // the list keeps catalog order and could repeat a heading. Not on the 2 MB V4's
+  // picker of three built-in apps, where the category names in every language would
+  // cost ~15 KB of its flash for nothing (lang_reach.py leaves them out of its table).
+  const uint8_t cf = CAP_STORE_SEARCH ? s_luastore_cat : storecat::kAll;
+  constexpr bool kCatHeads = STORE_CAT_UI;
   int* const view = s_lua_view;                // PSRAM: kLuaCatMax ints is too much for stack or DRAM
   if (!view || !s_lua_keys) return;            // allocated with the catalog (luaStoreTablesReady)
   int vn = 0, pinned = 0;
@@ -65606,17 +66170,29 @@ static void luaStoreRebuildList() {
     storefilter::SortKey* const keys = s_lua_keys;
     for (int i = 0; i < s_lua_cat_n; i++) {
       const LuaInstApp* in = luaStoreFindInstalled(s_lua_cat[i].id);
-      keys[i] = { s_lua_cat[i].name, s_lua_cat[i].released, CAP_STORE_SEARCH && in && luaVerNewer(s_lua_cat[i].ver, in->ver) };
+      keys[i] = { s_lua_cat[i].name, s_lua_cat[i].released, CAP_STORE_SEARCH && in && luaVerNewer(s_lua_cat[i].ver, in->ver),
+                  kCatHeads ? storecat::groupOf(s_lua_cat[i].cat, s_lua_cat[i].sub, cf) : (uint16_t)0 };
+      if (cf != storecat::kAll && s_lua_cat[i].cat != cf) continue;
       if (!storefilter::appMatches(s_lua_cat[i].name, s_lua_cat[i].id, s_lua_cat[i].desc, q)) continue;
       view[vn++] = i;
       if (keys[i].update) pinned++;
     }
     if (CAP_STORE_SEARCH) storefilter::sortView(view, vn, keys, s_luastore_sort);   // else catalog order
   }
+  uint16_t last_group = 0xFFFF;
   for (int k = 0; k < vn; k++) {
     const int i = view[k];   // the real catalog index, for every callback below
     if (pinned > 0 && k == 0) section(TR("Updates"));
-    if (pinned > 0 && pinned < vn && k == pinned) section(TR("Apps"));
+    if (!kCatHeads) {
+      if (pinned > 0 && pinned < vn && k == pinned) section(TR("Apps"));
+    } else if (k >= pinned && s_lua_keys[i].group != last_group) {
+#if STORE_CAT_UI
+      // Every category's apps with "All", one category's subcategories otherwise.
+      last_group = s_lua_keys[i].group;
+      section(TR(cf == storecat::kAll ? storecat::catName((uint8_t)last_group)
+                                      : storecat::subName(cf, (uint8_t)last_group)));
+#endif
+    }
     // Per card, because every description wraps differently. Content is the
     // title line plus the wrapped description, but never shorter than the icon
     // chip or the action button or those would poke out of a short card.
@@ -65723,7 +66299,9 @@ static void luaStoreRebuildList() {
 
   // ---- installed-but-not-in-catalog (sideloaded from the card) ----
   // Filtered by name and id: a sideload carries no description here.
+  // Sideloads carry no category, so a category filter hides them.
   auto sideShown = [&](int i) {
+    if (cf != storecat::kAll) return false;
     for (int c = 0; c < s_lua_cat_n; c++)
       if (strcmp(s_lua_cat[c].id, s_lua_inst[i].id) == 0) return false;
     return storefilter::appMatches(s_lua_inst[i].name, s_lua_inst[i].id, nullptr, q);
@@ -65767,7 +66345,7 @@ static void luaStoreRebuildList() {
     lv_obj_add_event_cb(b, luaStoreRemoveBtnCb, LV_EVENT_CLICKED, (void*)(intptr_t)i);
   }
 
-  if (CAP_STORE_SEARCH && q[0] && vn == 0 && side_n == 0 && s_lua_cat_n > 0) {
+  if (CAP_STORE_SEARCH && (q[0] || cf != storecat::kAll) && vn == 0 && side_n == 0 && s_lua_cat_n > 0) {
     lv_obj_t* card = lv_obj_create(s_luastore_list);
     lv_obj_remove_style_all(card);
     lv_obj_set_style_bg_color(card, lv_color_hex(COLOR_PANEL), LV_PART_MAIN);
@@ -65777,7 +66355,8 @@ static void luaStoreRebuildList() {
     styleGlass(card);
     lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
     char msg[160];
-    snprintf(msg, sizeof msg, TR("No apps match \"%s\""), q);
+    if (q[0]) snprintf(msg, sizeof msg, TR("No apps match \"%s\""), q);
+    else snprintf(msg, sizeof msg, "%s", TR("No apps in this category"));
     lv_obj_t* t = lv_label_create(card);
     useChainedFont(t);
     lv_label_set_text(t, msg);
@@ -65903,7 +66482,7 @@ static void openLuaStorePage() {
   lv_obj_set_style_pad_row(s_luastore_list, 6, LV_PART_MAIN);
 
 #if !(CAP_BUILTIN_LUA_APPS && !CAP_STORE_DOWNLOADS)
-  // Apps tab toolbar under the tab bar: [ search field ][ Sort ]. Starts hidden;
+  // Apps tab toolbar under the tab bar: [ search field ][ Category ][ Sort ]. Starts hidden;
   // luaStoreStyleTabs shows it on the Apps tab and moves the list down to make room.
   if (CAP_STORE_SEARCH) {
     const lv_coord_t tools_w = sw - 12;
@@ -65925,11 +66504,22 @@ static void openLuaStorePage() {
     }
     sort_w += 16;
     if (sort_w > tools_w / 2) sort_w = tools_w / 2;
+    // The category button shows a short name ("Mesh") and its arrow; the open list
+    // has the full names. Wide enough for the longest short name.
+    lv_coord_t cat_w = 0;
+    for (uint8_t c = 0; c <= storecat::kCatCount; c++) {
+      lv_point_t sz;
+      lv_txt_get_size(&sz, c == storecat::kCatCount ? TR("All") : TR(storecat::catShortName(c)),
+                      &g_font_12, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+      if (sz.x > cat_w) cat_w = sz.x;
+    }
+    cat_w += 30;                                  // padding and the arrow
+    if (cat_w > tools_w / 3) cat_w = tools_w / 3;
 
     lv_obj_t* ta = lv_textarea_create(tb);
     s_luastore_search_ta = ta;
     lv_obj_set_pos(ta, 0, 0);
-    lv_obj_set_width(ta, tools_w - sort_w - 4);
+    lv_obj_set_width(ta, tools_w - sort_w - cat_w - 8);
     styleCard(ta);
     lv_textarea_set_one_line(ta, true);
     taSetPlaceholder(ta, TR("Search apps"));
@@ -65947,6 +66537,27 @@ static void openLuaStorePage() {
     if (tools_h < lv_font_get_line_height(&g_font_12))   // no layout pass yet (hidden parent): one text line plus padding
       tools_h = lv_font_get_line_height(&g_font_12) + 4 + 2 * lv_obj_get_style_border_width(ta, LV_PART_MAIN);
     lv_obj_set_size(tb, tools_w, tools_h);
+
+    // Before the Sort button: focus order follows creation, and this sits between them.
+    lv_obj_t* dd = lv_dropdown_create(tb);
+    s_luastore_cat_dd = dd;
+    {
+      char opts[320];
+      size_t used = (size_t)snprintf(opts, sizeof opts, "%s", TR("All apps"));
+      for (uint8_t c = 0; c < storecat::kCatCount && used < sizeof opts; c++)
+        used += (size_t)snprintf(opts + used, sizeof opts - used, "\n%s", TR(storecat::catName(c)));
+      lv_dropdown_set_options(dd, opts);
+    }
+    styleDropdown(dd);
+    lv_obj_set_user_data(dd, (void*)"Category");   // the T-Deck Pro's picker page title
+    lv_obj_set_size(dd, cat_w, tools_h);
+    lv_obj_align(dd, LV_ALIGN_RIGHT_MID, -(sort_w + 4), 0);
+    lv_obj_set_style_radius(dd, 8, LV_PART_MAIN);
+    lv_obj_set_style_pad_ver(dd, 2, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(dd, 6, LV_PART_MAIN);
+    lv_dropdown_set_selected(dd, s_luastore_cat == storecat::kAll ? 0 : (uint16_t)(s_luastore_cat + 1));
+    luaStoreCatSetLabel();
+    lv_obj_add_event_cb(dd, luaStoreCatChangedCb, LV_EVENT_VALUE_CHANGED, nullptr);
 
     lv_obj_t* sb = lv_btn_create(tb);
     lv_obj_set_size(sb, sort_w, tools_h);
@@ -65966,7 +66577,8 @@ static void openLuaStorePage() {
     lv_obj_add_event_cb(sb, luaStoreSortBtnCb, LV_EVENT_CLICKED, nullptr);
 
     s_nav_store_tools[0] = ta;
-    s_nav_store_tools[1] = sb;
+    s_nav_store_tools[1] = dd;
+    s_nav_store_tools[2] = sb;
     s_luastore_tools_dy = tools_h + tools_gap;   // list keeps its 4 px gap below
     // Before the list, as it looks: a knob (the Pager) walks the stops in this order, and
     // after the list the search came last, past every app.
@@ -81242,7 +81854,7 @@ enum class LuaAudioCommandKind : uint8_t { Play, Pause, Resume, Stop, Release };
 enum class LuaAudioState : uint8_t { Stopped, Playing, Paused, Ended, Error };
 enum class LuaAudioRunResult : uint8_t { Ended, Stopped, Replaced, Released, Error };
 enum class LuaAudioTaskState : uint8_t { Stopped, Starting, Running, Stopping };
-enum class LuaAudioFormat : uint8_t { Wav, Mp3 };
+enum class LuaAudioFormat : uint8_t { Wav, Mp3, Stream };   // Stream: an http:// MP3 radio (#823)
 
 struct LuaAudioCommand {
   LuaAudioCommandKind kind = LuaAudioCommandKind::Stop;
@@ -81261,6 +81873,8 @@ struct LuaAudioStatus {
   char source[8] = "";
   char format[8] = "";
   char error[40] = "";
+  char title[96] = "";      // a stream's StreamTitle (the song now playing)
+  bool buffering = false;   // a stream waiting on the network
 };
 
 struct LuaAudioSinkSession {
@@ -81304,8 +81918,11 @@ static void luaAudioSetTrackStatus(const LuaAudioCommand& command, LuaAudioState
   luaAudioCopy(s_lua_audio_status.path, sizeof s_lua_audio_status.path, command.shown);
   luaAudioCopy(s_lua_audio_status.source, sizeof s_lua_audio_status.source, command.source);
   luaAudioCopy(s_lua_audio_status.format, sizeof s_lua_audio_status.format,
-               command.format == LuaAudioFormat::Mp3 ? "mp3" : "wav");
+               command.format == LuaAudioFormat::Wav ? "wav" : "mp3");
   luaAudioCopy(s_lua_audio_status.error, sizeof s_lua_audio_status.error, error);
+  s_lua_audio_status.title[0] = '\0';
+  s_lua_audio_status.buffering = command.format == LuaAudioFormat::Stream &&
+                                 state == LuaAudioState::Playing;
   portEXIT_CRITICAL(&s_lua_audio_mux);
 }
 
@@ -81314,6 +81931,7 @@ static void luaAudioSetState(uint32_t owner, LuaAudioState state, const char* er
   if (s_lua_audio_status.owner == owner) {
     s_lua_audio_status.state = state;
     luaAudioCopy(s_lua_audio_status.error, sizeof s_lua_audio_status.error, error);
+    if (state != LuaAudioState::Playing) s_lua_audio_status.buffering = false;
   }
   portEXIT_CRITICAL(&s_lua_audio_mux);
 }
@@ -81355,6 +81973,13 @@ static bool luaAudioSinkBegin(uint32_t source_rate, LuaAudioSinkSession* sink,
   s_max_codec.setVolumePercent((uint8_t)volume);
   s_max_codec.setMute(false);
   sink->output_rate = source_rate;
+#elif defined(HAS_WIO_TRACKER_L2)
+  // Codec + amp come up on the UI task (wioL2AudioService); this waits for them.
+  if (!wioL2AudioStreamBegin(source_rate, (uint8_t)volume)) {
+    if (error) *error = "audio unavailable";
+    return false;
+  }
+  sink->output_rate = source_rate;
 #elif defined(HAS_TDISPLAY_P4)
   if (!p4AudioStreamBegin()) {
     if (error) *error = "audio unavailable";
@@ -81389,6 +82014,8 @@ static bool luaAudioSinkWrite(LuaAudioSinkSession* sink, const int16_t* samples,
   const size_t bytes = frames * sizeof(int16_t);
   return i2s_write(kI2sPort, samples, bytes, &written, pdMS_TO_TICKS(300)) == ESP_OK &&
          written == bytes;
+#elif defined(HAS_WIO_TRACKER_L2)
+  return wioL2AudioStreamWrite(samples, frames);
 #elif defined(HAS_TDISPLAY_P4)
   return p4AudioStreamWrite(samples, frames);
 #elif defined(HAS_TANMATSU)
@@ -81414,6 +82041,8 @@ static void luaAudioSinkEnd(LuaAudioSinkSession* sink) {
 #elif defined(HAS_TDECK_MAX)
   maxAudioUninstall();
   board.setAmpEnabled(false);
+#elif defined(HAS_WIO_TRACKER_L2)
+  wioL2AudioStreamEnd();   // codec + amp switch off on the next UI loop
 #elif defined(HAS_TDISPLAY_P4)
   p4AudioStreamEnd();
 #elif defined(HAS_TANMATSU)
@@ -81780,6 +82409,396 @@ static LuaAudioRunResult luaAudioRunMp3Track(const LuaAudioCommand& command,
   return result;
 }
 
+#if CAP_LUA_AUDIO_STREAM
+// ---- Internet radio (#823) -------------------------------------------------
+// An Icecast / Shoutcast MP3 stream, decoded with the same minimp3 and written to
+// the same speaker path as a local .mp3. Plain http:// only: a TLS handshake
+// wants ~30 KB of internal heap this board doesn't have once Wi-Fi is up.
+//
+// The socket is read without blocking into a PSRAM buffer; decoding starts once
+// ~1 s of 128 kbit/s audio is in. If the network falls behind, silence goes out
+// (keeping the I2S clock steady) while the buffer refills, and status reports
+// buffering. The parsing lives in IcyStream.h, where the host test covers it.
+static constexpr size_t kStreamBuffer = 64 * 1024;
+static constexpr size_t kStreamPrebuffer = 16 * 1024;
+static constexpr uint32_t kStreamConnectMs = 5000;
+static constexpr uint32_t kStreamTcpConnectMs = 3000;   // the TCP connect alone: a close waits on it
+static constexpr uint32_t kStreamStallMs = 10000;
+
+struct LuaStreamWork {
+  mp3dec_t decoder;
+  mp3dec_scratch_t scratch;
+  uint8_t audio[kStreamBuffer];
+  uint8_t chunk[2048];
+  char head[4096];
+  char url[224];
+  char next[224];
+  mp3d_sample_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
+  IcyStream::Demux demux;
+};
+
+static void luaAudioSetStreamInfo(uint32_t owner, const char* title, bool buffering) {
+  portENTER_CRITICAL(&s_lua_audio_mux);
+  if (s_lua_audio_status.owner == owner) {
+    if (title) luaAudioCopy(s_lua_audio_status.title, sizeof s_lua_audio_status.title, title);
+    s_lua_audio_status.buffering = buffering;
+  }
+  portEXIT_CRITICAL(&s_lua_audio_mux);
+}
+
+enum class LuaStreamOpen : uint8_t { Ok, Control, Error };
+
+// Connects to command.path, following redirects and a .pls/.m3u, and leaves
+// `client` positioned at the audio with the headers consumed. Any audio bytes
+// that arrived with the headers are fed through the demuxer into work->audio.
+// noinline, both: their frames (URL, request, host header) would otherwise fold into
+// the audio worker's next to the WAV and MP3 runners on its 8 KB stack, the way an
+// inlined job once overflowed the tile worker.
+static LuaStreamOpen __attribute__((noinline)) luaStreamOpen(const LuaAudioCommand& command, WiFiClient& client,
+                                   LuaStreamWork* work, size_t* audio_count,
+                                   LuaAudioCommand* replacement, LuaAudioRunResult* result,
+                                   char* error, size_t error_cap) {
+  luaAudioCopy(work->url, sizeof work->url, command.path);
+  for (int hop = 0; hop < 5; ++hop) {
+    IcyStream::Url url;
+    const IcyStream::UrlResult parsed = IcyStream::parseUrl(work->url, &url);
+    if (parsed == IcyStream::UrlResult::Https) { luaAudioCopy(error, error_cap, "https not supported"); return LuaStreamOpen::Error; }
+    if (parsed != IcyStream::UrlResult::Ok) { luaAudioCopy(error, error_cap, "bad url"); return LuaStreamOpen::Error; }
+    if (!luaHostWifiUp()) { luaAudioCopy(error, error_cap, "no wi-fi"); return LuaStreamOpen::Error; }
+
+    client.stop();
+    if (!client.connect(url.host, url.port, (int32_t)kStreamTcpConnectMs)) {
+      luaAudioCopy(error, error_cap, "connect failed");
+      return LuaStreamOpen::Error;
+    }
+    if (luaAudioPollControl(command, replacement, result)) return LuaStreamOpen::Control;
+
+    char host_header[140];
+    if (url.port == 80) luaAudioCopy(host_header, sizeof host_header, url.host);
+    else snprintf(host_header, sizeof host_header, "%s:%u", url.host, (unsigned)url.port);
+    char request[512];
+    const int request_len = snprintf(request, sizeof request,
+      "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: wadamesh\r\nAccept: */*\r\n"
+      "Icy-MetaData: 1\r\nConnection: close\r\n\r\n",
+      url.path, host_header);
+    if (request_len <= 0 || (size_t)request_len >= sizeof request ||
+        client.write((const uint8_t*)request, (size_t)request_len) != (size_t)request_len) {
+      luaAudioCopy(error, error_cap, "connect failed");
+      return LuaStreamOpen::Error;
+    }
+
+    // Headers: everything up to the blank line. The bytes after it are body.
+    size_t head_len = 0;
+    char* body = nullptr;
+    const uint32_t started = millis();
+    while (!body) {
+      if (luaAudioPollControl(command, replacement, result)) return LuaStreamOpen::Control;
+      const int avail = client.available();
+      if (avail > 0) {
+        size_t room = sizeof work->head - 1 - head_len;
+        if (!room) { luaAudioCopy(error, error_cap, "bad response"); return LuaStreamOpen::Error; }
+        if ((size_t)avail < room) room = (size_t)avail;
+        const int got = client.read((uint8_t*)work->head + head_len, room);
+        if (got > 0) head_len += (size_t)got;
+        work->head[head_len] = '\0';
+        char* end = strstr(work->head, "\r\n\r\n");
+        if (end) { *end = '\0'; body = end + 4; }
+        else if ((end = strstr(work->head, "\n\n")) != nullptr) { *end = '\0'; body = end + 2; }
+      } else if (!client.connected()) {
+        luaAudioCopy(error, error_cap, "no response");
+        return LuaStreamOpen::Error;
+      } else if (millis() - started > kStreamConnectMs) {
+        luaAudioCopy(error, error_cap, "timed out");
+        return LuaStreamOpen::Error;
+      } else {
+        vTaskDelay(pdMS_TO_TICKS(10));
+      }
+    }
+    const size_t body_len = head_len - (size_t)(body - work->head);
+
+    int status = -1;
+    uint32_t metaint = 0;
+    const char* content_type = "";
+    const char* location = nullptr;
+    char* line = work->head;
+    for (bool first = true; line && *line; first = false) {
+      char* eol = strchr(line, '\n');
+      if (eol) { *eol = '\0'; if (eol > line && eol[-1] == '\r') eol[-1] = '\0'; }
+      if (first) status = IcyStream::statusCode(line);
+      else if (const char* v = IcyStream::headerValue(line, "Content-Type")) content_type = v;
+      else if (const char* v = IcyStream::headerValue(line, "icy-metaint")) metaint = (uint32_t)strtoul(v, nullptr, 10);
+      else if (const char* v = IcyStream::headerValue(line, "Location")) location = v;
+      line = eol ? eol + 1 : nullptr;
+    }
+
+    if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && location) {
+      // Absolute, protocol-relative ("//cdn/x"), host-relative ("/x") or relative to
+      // the current path ("x.mp3"). Too long to hold is an error, not a cut address.
+      int n;
+      if (!strncasecmp(location, "http://", 7) || !strncasecmp(location, "https://", 8)) {
+        n = snprintf(work->next, sizeof work->next, "%s", location);
+      } else if (location[0] == '/' && location[1] == '/') {
+        n = snprintf(work->next, sizeof work->next, "http:%s", location);
+      } else if (location[0] == '/') {
+        n = snprintf(work->next, sizeof work->next, "http://%s:%u%s", url.host, url.port, location);
+      } else {
+        const char* q = strchr(url.path, '?');               // a '/' in the query is not a directory
+        const int plen = q ? (int)(q - url.path) : (int)strlen(url.path);
+        int dir = 0;
+        for (int j = 0; j < plen; ++j) if (url.path[j] == '/') dir = j + 1;
+        n = snprintf(work->next, sizeof work->next, "http://%s:%u%.*s%s%s", url.host, url.port,
+                     dir, url.path, dir ? "" : "/", location);
+      }
+      if (n <= 0 || (size_t)n >= sizeof work->next) { luaAudioCopy(error, error_cap, "bad redirect"); return LuaStreamOpen::Error; }
+      luaAudioCopy(work->url, sizeof work->url, work->next);
+      continue;
+    }
+    if (status != 200) {
+      if (status < 0) luaAudioCopy(error, error_cap, "bad response");
+      else snprintf(error, error_cap, "http %d", status);
+      return LuaStreamOpen::Error;
+    }
+
+    IcyStream::Kind kind = IcyStream::classify(content_type);
+    if (kind == IcyStream::Kind::Unknown && IcyStream::looksLikePlaylist(url.path))
+      kind = IcyStream::Kind::Playlist;
+    if (kind == IcyStream::Kind::Hls) { luaAudioCopy(error, error_cap, "HLS not supported"); return LuaStreamOpen::Error; }
+    if (kind == IcyStream::Kind::Aac) { luaAudioCopy(error, error_cap, "unsupported codec"); return LuaStreamOpen::Error; }
+    if (kind == IcyStream::Kind::Unknown && !strncasecmp(content_type, "text/", 5)) {
+      luaAudioCopy(error, error_cap, "not an audio stream");
+      return LuaStreamOpen::Error;
+    }
+
+    if (kind == IcyStream::Kind::Playlist) {
+      // A playlist is a few hundred bytes: read it whole (to close or 4 KB).
+      size_t len = body_len;
+      memmove(work->head, body, len);
+      const uint32_t t0 = millis();
+      while (len < sizeof work->head - 1 && millis() - t0 < kStreamConnectMs) {
+        if (luaAudioPollControl(command, replacement, result)) return LuaStreamOpen::Control;
+        const int avail = client.available();
+        if (avail > 0) {
+          size_t room = sizeof work->head - 1 - len;
+          if ((size_t)avail < room) room = (size_t)avail;
+          const int got = client.read((uint8_t*)work->head + len, room);
+          if (got > 0) len += (size_t)got;
+        } else if (!client.connected()) {
+          break;
+        } else {
+          vTaskDelay(pdMS_TO_TICKS(10));
+        }
+      }
+      client.stop();
+      const IcyStream::PlaylistResult pr =
+        IcyStream::playlistUrl(work->head, len, work->next, sizeof work->next);
+      if (pr == IcyStream::PlaylistResult::Hls) { luaAudioCopy(error, error_cap, "HLS not supported"); return LuaStreamOpen::Error; }
+      if (pr != IcyStream::PlaylistResult::Ok) { luaAudioCopy(error, error_cap, "empty playlist"); return LuaStreamOpen::Error; }
+      luaAudioCopy(work->url, sizeof work->url, work->next);
+      continue;
+    }
+
+    work->demux.reset(metaint);
+    *audio_count = body_len ? work->demux.feed((const uint8_t*)body, body_len, work->audio) : 0;
+    return LuaStreamOpen::Ok;
+  }
+  luaAudioCopy(error, error_cap, "too many redirects");
+  return LuaStreamOpen::Error;
+}
+
+static LuaAudioRunResult __attribute__((noinline)) luaAudioRunStream(const LuaAudioCommand& command,
+                                           LuaAudioCommand* replacement) {
+  void* mem = heap_caps_malloc(sizeof(LuaStreamWork), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!mem) {
+    luaAudioSetTrackStatus(command, LuaAudioState::Error, "out of memory");
+    return LuaAudioRunResult::Error;
+  }
+  LuaStreamWork* work = new (mem) LuaStreamWork();
+  s_wada_mp3_scratch = &work->scratch;
+  mp3dec_init(&work->decoder);
+
+  luaAudioSetTrackStatus(command, LuaAudioState::Playing);
+  __atomic_store_n(&s_lua_audio_active, true, __ATOMIC_RELEASE);
+
+  LuaAudioRunResult result = LuaAudioRunResult::Ended;
+  char run_error[40] = "";
+  WiFiClient client;
+  size_t count = 0, start = 0;
+  const LuaStreamOpen opened = luaStreamOpen(command, client, work, &count, replacement, &result,
+                                             run_error, sizeof run_error);
+  if (opened == LuaStreamOpen::Error) result = LuaAudioRunResult::Error;
+
+  LuaAudioSinkSession sink;
+  uint32_t source_rate = 0;
+  uint64_t resample_phase = 0;
+  int16_t output[256];
+  size_t output_count = 0;
+  bool eof = false, decoded_any = false, interrupted = opened != LuaStreamOpen::Ok;
+  bool buffering = true;
+  size_t buffer_target = kStreamPrebuffer;
+  uint32_t last_data = millis();
+  static const int16_t kSilence[256] = {};
+
+  while (!interrupted) {
+    if (luaAudioPollControl(command, replacement, &result)) break;
+
+    // Network -> buffer, never blocking: whatever the socket has right now.
+    bool got_data = false;
+    if (!eof) {
+      if (start && start + count + sizeof work->chunk > sizeof work->audio) {
+        memmove(work->audio, work->audio + start, count);
+        start = 0;
+      }
+      const int avail = client.available();
+      if (avail > 0 && start + count + sizeof work->chunk <= sizeof work->audio) {
+        const size_t want = (size_t)avail < sizeof work->chunk ? (size_t)avail : sizeof work->chunk;
+        const int got = client.read(work->chunk, want);
+        if (got > 0) {
+          count += work->demux.feed(work->chunk, (size_t)got, work->audio + start + count);
+          last_data = millis();
+          got_data = true;
+          if (work->demux.takeChanged())
+            luaAudioSetStreamInfo(command.owner, work->demux.title(), buffering);
+        }
+      } else if (avail <= 0 && !client.connected()) {
+        eof = true;
+      } else if (avail <= 0 && millis() - last_data > kStreamStallMs) {
+        result = LuaAudioRunResult::Error;
+        luaAudioCopy(run_error, sizeof run_error, luaHostWifiUp() ? "stream lost" : "no wi-fi");
+        break;
+      }
+    }
+
+    if (buffering) {
+      if (count >= buffer_target || eof) {
+        buffering = false;
+        luaAudioSetStreamInfo(command.owner, nullptr, false);
+      } else {
+        // Keep the speaker fed with silence (and the loop paced by it) while waiting.
+        if (sink.open) {
+          if (!luaAudioSinkWrite(&sink, kSilence, sizeof kSilence / sizeof kSilence[0])) {
+            result = LuaAudioRunResult::Error;
+            luaAudioCopy(run_error, sizeof run_error, "output failed");
+            break;
+          }
+        } else if (!got_data) {
+          vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        continue;
+      }
+    }
+
+    if (!count) {
+      if (eof) break;
+      buffering = true;
+      buffer_target = kStreamPrebuffer;
+      luaAudioSetStreamInfo(command.owner, nullptr, true);
+      continue;
+    }
+
+    mp3dec_frame_info_t info = {};
+    const int samples = mp3dec_decode_frame(&work->decoder, work->audio + start, (int)count,
+                                            work->pcm, &info);
+    if (info.frame_bytes < 0 || (size_t)info.frame_bytes > count) {
+      result = LuaAudioRunResult::Error;
+      luaAudioCopy(run_error, sizeof run_error, "decode failed");
+      break;
+    }
+    if (info.frame_bytes == 0) {
+      // minimp3 wants more bytes than are buffered (or found no frame in them).
+      if (eof) break;
+      if (count >= sizeof work->audio - sizeof work->chunk) {
+        result = LuaAudioRunResult::Error;
+        luaAudioCopy(run_error, sizeof run_error, "unsupported stream");
+        break;
+      }
+      buffering = true;
+      buffer_target = count < kStreamPrebuffer ? kStreamPrebuffer : count + sizeof work->chunk;
+      luaAudioSetStreamInfo(command.owner, nullptr, true);
+      continue;
+    }
+    start += (size_t)info.frame_bytes;
+    count -= (size_t)info.frame_bytes;
+    if (!count) start = 0;
+
+    if (samples <= 0) continue;
+    if (info.layer != 3 || (info.channels != 1 && info.channels != 2) ||
+        info.hz < 8000 || info.hz > 48000) {
+      result = LuaAudioRunResult::Error;
+      luaAudioCopy(run_error, sizeof run_error, "unsupported stream");
+      break;
+    }
+    if (sink.open && source_rate != (uint32_t)info.hz) {
+      // A station can switch rate between programmes: reopen at the new one.
+      if (output_count) luaAudioSinkWrite(&sink, output, output_count);
+      output_count = 0;
+      luaAudioSinkEnd(&sink);
+      sink = LuaAudioSinkSession();
+      resample_phase = 0;
+    }
+    if (!sink.open) {
+      const char* sink_error = nullptr;
+      if (!luaAudioSinkBegin((uint32_t)info.hz, &sink, &sink_error)) {
+        result = LuaAudioRunResult::Error;
+        luaAudioCopy(run_error, sizeof run_error, sink_error ? sink_error : "audio unavailable");
+        break;
+      }
+      source_rate = (uint32_t)info.hz;
+    }
+
+    decoded_any = true;
+    for (int i = 0; i < samples; ++i) {
+      int32_t sample = info.channels == 2
+        ? ((int32_t)work->pcm[2 * i] + work->pcm[2 * i + 1]) / 2
+        : work->pcm[i];
+      sample = (int32_t)((float)sample * sink.gain);
+      if (sample > 32767) sample = 32767;
+      else if (sample < -32768) sample = -32768;
+
+      resample_phase += sink.output_rate;
+      while (resample_phase >= source_rate) {
+        output[output_count++] = (int16_t)sample;
+        resample_phase -= source_rate;
+        if (output_count == sizeof output / sizeof output[0]) {
+          if (!luaAudioSinkWrite(&sink, output, output_count)) {
+            result = LuaAudioRunResult::Error;
+            luaAudioCopy(run_error, sizeof run_error, "output failed");
+            interrupted = true;
+            break;
+          }
+          output_count = 0;
+        }
+      }
+      if (interrupted) break;
+    }
+  }
+
+  if (!interrupted && result == LuaAudioRunResult::Ended) {
+    if (!decoded_any) {
+      result = LuaAudioRunResult::Error;
+      luaAudioCopy(run_error, sizeof run_error, eof ? "stream ended" : "unsupported stream");
+    } else if (output_count) {
+      luaAudioSinkWrite(&sink, output, output_count);
+    }
+  }
+
+  client.stop();
+  luaAudioSinkEnd(&sink);
+  s_wada_mp3_scratch = nullptr;
+  work->~LuaStreamWork();
+  heap_caps_free(mem);
+  __atomic_store_n(&s_lua_audio_active, false, __ATOMIC_RELEASE);
+
+  if (result == LuaAudioRunResult::Ended)
+    luaAudioSetState(command.owner, LuaAudioState::Ended);
+  else if (result == LuaAudioRunResult::Stopped || result == LuaAudioRunResult::Released)
+    luaAudioSetState(command.owner, LuaAudioState::Stopped);
+  else if (result == LuaAudioRunResult::Error)
+    luaAudioSetState(command.owner, LuaAudioState::Error,
+                     run_error[0] ? run_error : "playback failed");
+  return result;
+}
+#endif  // CAP_LUA_AUDIO_STREAM
+
 static void luaAudioWorker(void*) {
   ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
   bool release = false;
@@ -81798,7 +82817,13 @@ static void luaAudioWorker(void*) {
 
     for (;;) {
       LuaAudioCommand replacement;
-      const LuaAudioRunResult result = command.format == LuaAudioFormat::Mp3
+      LuaAudioRunResult result;
+#if CAP_LUA_AUDIO_STREAM
+      if (command.format == LuaAudioFormat::Stream)
+        result = luaAudioRunStream(command, &replacement);
+      else
+#endif
+      result = command.format == LuaAudioFormat::Mp3
         ? luaAudioRunMp3Track(command, &replacement)
         : luaAudioRunTrack(command, &replacement);
       if (result == LuaAudioRunResult::Replaced) {
@@ -81839,35 +82864,11 @@ static bool luaAudioPathEndsWith(const char* path, const char* suffix) {
   }
   return true;
 }
-}  // namespace
 
-bool luaHostAudioPlay(fs::FS* fs, const char* path, const char* shown, const char* source,
-                      uint32_t owner, char* error, size_t error_cap) {
-  if (!fs) return luaAudioReturnError(error, error_cap, "no storage");
-  if (!path || !path[0] || strlen(path) >= 224)
-    return luaAudioReturnError(error, error_cap, "bad path");
-  if (!g_lv.task || g_lv.task->isBuzzerQuiet() || touchPrefsGetSoundVolume() == 0)
-    return luaAudioReturnError(error, error_cap, "muted");
-
-  File probe = fs->open(path, "r");
-  if (!probe || probe.isDirectory()) {
-    if (probe) probe.close();
-    return luaAudioReturnError(error, error_cap, "not found");
-  }
-  uint16_t channels = 0;
-  uint32_t rate = 0, data_len = 0;
-  LuaAudioFormat format;
-  bool supported = false;
-  if (luaAudioPathEndsWith(shown, ".wav")) {
-    format = LuaAudioFormat::Wav;
-    supported = wavParse(probe, &channels, &rate, &data_len) && data_len > 0;
-  } else if (luaAudioPathEndsWith(shown, ".mp3")) {
-    format = LuaAudioFormat::Mp3;
-    supported = probe.size() > 0;
-  }
-  probe.close();
-  if (!supported) return luaAudioReturnError(error, error_cap, "unsupported format");
-
+// Starts the worker if needed and queues a Play. `storage`: the track reads
+// the SD card / app filesystem, so the storage lifecycle must wait for it.
+static bool luaAudioEnqueuePlay(LuaAudioCommand& command, bool storage,
+                                char* error, size_t error_cap) {
   if (!s_lua_audio_queue) s_lua_audio_queue = xQueueCreate(4, sizeof(LuaAudioCommand));
   if (!s_lua_audio_queue) return luaAudioReturnError(error, error_cap, "out of memory");
 
@@ -81902,6 +82903,45 @@ bool luaHostAudioPlay(fs::FS* fs, const char* path, const char* shown, const cha
     portEXIT_CRITICAL(&s_lua_audio_mux);
   }
 
+  if (storage) __atomic_fetch_add(&s_lua_audio_storage_pending, 1u, __ATOMIC_ACQ_REL);
+  if (xQueueSend(s_lua_audio_queue, &command, 0) != pdPASS) {
+    if (storage) __atomic_fetch_sub(&s_lua_audio_storage_pending, 1u, __ATOMIC_ACQ_REL);
+    if (start_task) xTaskNotifyGive(task);
+    return luaAudioReturnError(error, error_cap, "busy");
+  }
+  luaAudioSetTrackStatus(command, LuaAudioState::Playing);
+  if (start_task) xTaskNotifyGive(task);
+  return true;
+}
+}  // namespace
+
+bool luaHostAudioPlay(fs::FS* fs, const char* path, const char* shown, const char* source,
+                      uint32_t owner, char* error, size_t error_cap) {
+  if (!fs) return luaAudioReturnError(error, error_cap, "no storage");
+  if (!path || !path[0] || strlen(path) >= 224)
+    return luaAudioReturnError(error, error_cap, "bad path");
+  if (!g_lv.task || g_lv.task->isBuzzerQuiet() || touchPrefsGetSoundVolume() == 0)
+    return luaAudioReturnError(error, error_cap, "muted");
+
+  File probe = fs->open(path, "r");
+  if (!probe || probe.isDirectory()) {
+    if (probe) probe.close();
+    return luaAudioReturnError(error, error_cap, "not found");
+  }
+  uint16_t channels = 0;
+  uint32_t rate = 0, data_len = 0;
+  LuaAudioFormat format;
+  bool supported = false;
+  if (luaAudioPathEndsWith(shown, ".wav")) {
+    format = LuaAudioFormat::Wav;
+    supported = wavParse(probe, &channels, &rate, &data_len) && data_len > 0;
+  } else if (luaAudioPathEndsWith(shown, ".mp3")) {
+    format = LuaAudioFormat::Mp3;
+    supported = probe.size() > 0;
+  }
+  probe.close();
+  if (!supported) return luaAudioReturnError(error, error_cap, "unsupported format");
+
   LuaAudioCommand command;
   command.kind = LuaAudioCommandKind::Play;
   command.fs = fs;
@@ -81910,16 +82950,40 @@ bool luaHostAudioPlay(fs::FS* fs, const char* path, const char* shown, const cha
   luaAudioCopy(command.path, sizeof command.path, path);
   luaAudioCopy(command.shown, sizeof command.shown, shown);
   luaAudioCopy(command.source, sizeof command.source, source);
-  __atomic_fetch_add(&s_lua_audio_storage_pending, 1u, __ATOMIC_ACQ_REL);
-  if (xQueueSend(s_lua_audio_queue, &command, 0) != pdPASS) {
-    __atomic_fetch_sub(&s_lua_audio_storage_pending, 1u, __ATOMIC_ACQ_REL);
-    if (start_task) xTaskNotifyGive(task);
-    return luaAudioReturnError(error, error_cap, "busy");
-  }
-  luaAudioSetTrackStatus(command, LuaAudioState::Playing);
-  if (start_task) xTaskNotifyGive(task);
-  return true;
+  return luaAudioEnqueuePlay(command, true, error, error_cap);
 }
+
+#if CAP_LUA_AUDIO_STREAM
+bool luaHostAudioStream(const char* url, uint32_t owner, char* error, size_t error_cap) {
+  IcyStream::Url parsed;
+  const IcyStream::UrlResult r = IcyStream::parseUrl(url, &parsed);
+  if (r == IcyStream::UrlResult::Https) return luaAudioReturnError(error, error_cap, "https not supported");
+  if (r != IcyStream::UrlResult::Ok || strlen(url) >= sizeof(LuaAudioCommand::path))
+    return luaAudioReturnError(error, error_cap, "bad url");
+  if (!g_lv.task || g_lv.task->isBuzzerQuiet() || touchPrefsGetSoundVolume() == 0)
+    return luaAudioReturnError(error, error_cap, "muted");
+  if (!luaHostWifiUp()) return luaAudioReturnError(error, error_cap, "no wi-fi");
+
+  LuaAudioCommand command;
+  command.kind = LuaAudioCommandKind::Play;
+  command.owner = owner;
+  command.format = LuaAudioFormat::Stream;
+  luaAudioCopy(command.path, sizeof command.path, url);
+  luaAudioCopy(command.shown, sizeof command.shown, url);
+  luaAudioCopy(command.source, sizeof command.source, "net");
+  return luaAudioEnqueuePlay(command, false, error, error_cap);
+}
+
+void luaHostAudioStreamInfo(uint32_t owner, char* title, size_t title_cap, bool* buffering) {
+  LuaAudioStatus status;
+  portENTER_CRITICAL(&s_lua_audio_mux);
+  status = s_lua_audio_status;
+  portEXIT_CRITICAL(&s_lua_audio_mux);
+  if (status.owner != owner) status = LuaAudioStatus();
+  luaAudioCopy(title, title_cap, status.title);
+  if (buffering) *buffering = status.buffering;
+}
+#endif
 
 bool luaHostAudioPause(uint32_t owner, bool pause) {
   LuaAudioState state;
@@ -81927,11 +82991,13 @@ bool luaHostAudioPause(uint32_t owner, bool pause) {
   LuaAudioTaskState task_state;
   portENTER_CRITICAL(&s_lua_audio_mux);
   state = s_lua_audio_status.owner == owner ? s_lua_audio_status.state : LuaAudioState::Stopped;
+  const bool is_stream = s_lua_audio_status.owner == owner && !strcmp(s_lua_audio_status.source, "net");
   task = s_lua_audio_task;
   task_state = s_lua_audio_task_state;
   portEXIT_CRITICAL(&s_lua_audio_mux);
   if (!task || task_state != LuaAudioTaskState::Running ||
       (pause ? state != LuaAudioState::Playing : state != LuaAudioState::Paused)) return false;
+  if (is_stream) return false;   // a live stream can't pause: the server would drop the idle socket
   LuaAudioCommand command;
   command.kind = pause ? LuaAudioCommandKind::Pause : LuaAudioCommandKind::Resume;
   command.owner = owner;
@@ -81972,6 +83038,11 @@ bool luaHostAudioStop(uint32_t owner, bool release) {
 
   for (int i = 0; i < 160; ++i) {
     vTaskDelay(pdMS_TO_TICKS(5));
+#if defined(HAS_WIO_TRACKER_L2)
+    // The worker may be waiting for the speaker bring-up, which only this (UI) task
+    // runs: keep serving it, or both wait out the full 800 ms.
+    wioL2AudioService();
+#endif
     portENTER_CRITICAL(&s_lua_audio_mux);
     task = s_lua_audio_task;
     portEXIT_CRITICAL(&s_lua_audio_mux);
@@ -85641,6 +86712,8 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   s_map_show_contacts = touchPrefsGetMapShowContacts();
   { uint8_t v = 0; s_map_fav_only = touchPrefsGetBlob("map_fav", &v, 1) == 1 && v; }   // map options: Favorites only
   { uint8_t v = 1; s_map_marker_names = touchPrefsGetBlob("map_names", &v, 1) != 1 || v; }   // map options: Names at zoom 15+
+  { uint8_t v = 1; s_map_fx_on = touchPrefsGetBlob("map_fx", &v, 1) != 1 || v; }   // map options: Traffic animations
+  screenFlashLoad();   // Settings > Display > New messages > Screen flash
 #if CAP_MAP_PMTILES
   { uint8_t v = 0; s_map_zoom_fit = touchPrefsGetBlob("map_zfit", &v, 1) == 1 && v; }  // map options: map zoom levels only
 #endif
@@ -86760,7 +87833,7 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
 #if defined(HELTEC_LORA_V4_TFT)
     // Heltec V4.3 high-gain FEM LNA: apply the saved state at boot (default OFF / bypassed on
     // the plain V4; ON on the V4-R8 since prefs v49). No-op on a V4.2 board (femLnaControllable() == false).
-    if (board.femLnaControllable()) board.setFemLnaEnable(touchPrefsGetFemLna());
+    femLnaApplyMode(touchPrefsGetFemLnaMode(), true);   // Off, On, or Automatic from its last decision
 #endif
 #if defined(HAS_TDECK_MAX)
     if (touchPrefsGetAntExtAlways()) board.xlWrite(TDMAX_XL_LORA_SEL, false);   // #777; boot starts on-board
@@ -90443,6 +91516,9 @@ void UITask::newMsgImpl(uint8_t path_len, const char* from_name, const char* tex
     s_glance_lit_ms = millis();
     s_glance_fading_out = false;   // a new message cancels any fade-out already begun
   }
+  // Screen flash (oversight8488): the same rules as the glance for Do Not Disturb and muted
+  // channels, but whether or not the screen is dark.
+  if (s_sflash.count && !dndActive() && !glance_muted) screenFlashStart(0);
 #endif
   // Inbound route (repeater hashes) for the Info popup — flood RX only; read
   // synchronously from MyMesh, which stashed it just before this call.
@@ -91666,6 +92742,9 @@ void UITask::loop() {
 #if CAP_MAP_PULSES
   mapPulseFromRxLog(now);   // traffic we only hear, along the map's lines (#827)
 #endif
+#if defined(HELTEC_LORA_V4_TFT)
+  if (!s_spectrum_active) femLnaAutoTick((uint32_t)now);   // the spectrum analyzer owns the radio while it is open
+#endif
 
   /* User button (BOOT / PIN_USER_BTN): press toggles the screen. When the
    * panel is off it wakes + resets the idle timer; when on it locks
@@ -92011,12 +93090,18 @@ void UITask::loop() {
   // The PIN screen goes with the light: a screen that went dark (idle, the
   // burn-in guard, a lock) drops whatever it was asking.
   if (s_pin_root && _screen_off) pinPadClose();
-  // A PIN locks the device from boot: once the splash has gone, ask for it.
+  // A PIN locks the device from boot: once the splash has gone, ask for it. Without
+  // one, "Lock at startup" (#1010) just locks: a reset in a pocket stays locked.
   {
     static bool s_boot_pin_checked = false;
     if (!s_boot_pin_checked && !s_splash_root) {
       s_boot_pin_checked = true;
-      if (s_pin_on && !_manual_lock && !s_setup_root) { lockScreen(); unlockScreen(); }
+      if (!_manual_lock && !s_setup_root) {
+        if (s_pin_on) { lockScreen(); unlockScreen(); }
+#if defined(ESP32) && !defined(HAS_CROWPANEL_35) && !defined(HAS_CROWPANEL_50) && !defined(HAS_CROWPANEL_P4_101)
+        else if (touchPrefsGetLockOnBoot()) lockScreen();
+#endif
+      }
     }
   }
 
