@@ -1041,7 +1041,12 @@ These are left intentionally unset/unwired rather than guessed:
    ~offset-mV garbage — `getBattMilliVolts()` now filters per-sample and holds
    the last good reading. (c) Still open, hardware: whether "stuck at charging
    voltage after unplug" beyond that is pack/charger chemistry at the divider
-   node — needs the raw-mV serial print on a real unit. Related:
+   node — needs the raw-mV serial print on a real unit.
+   **Update (#315 on the app's tracker):** U6 is an LGS4056HDA-**4.35**, a
+   high-voltage Li-ion charger, so 100% now defaults to 4.35 V on the M9 (was
+   4.2 V: everything from 4.35 V down to 4.2 V read 100%). Settings > Battery
+   now prints the voltage being read and the 100% point, so a reading that
+   doesn't fall on battery can be seen without a serial cable. Related:
    `batteryIsCharging()` is compile-time FALSE on M9 (no charge detection at
    all); widening the T-Deck's voltage-threshold detection to M9 needs
    hardware confirmation that the charger raises the divider node the same way.
