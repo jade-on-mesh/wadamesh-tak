@@ -1,0 +1,26 @@
+# Wadamesh-tak: Seeed Wio Tracker L2 (16 MB) with 4.625 MB app slots.
+#
+# beta_114 brought audio and MP3 streaming to this board (~170 KB), which took
+# the fork's image past the 4.375 MB slots of partitions_tft_touch_big_app.csv
+# (the Heltec V4 and CrowPanel boards stay on that one). Each app slot grows by
+# 0.25 MB, taken from the map tile partition (3.75 -> 3.25 MB). spiffs (user
+# data: prefs, contacts, channels, chat history) keeps its offset and size.
+#
+# Moving to it takes one USB install of the merged image (the web flasher). An
+# app-only OTA can't change the table; the old slots refuse an image this size
+# cleanly. The tile partition moves, so it is formatted empty on first mount and
+# fills again.
+#
+#   0x010000-0x4B0000  app0    4.625 MB (ota_0)
+#   0x4B0000-0x950000  app1    4.625 MB (ota_1)
+#   0x950000-0xC90000  tiles   3.25 MB  (LittleFS, 0x83)
+#   0xC90000-0xFF0000  spiffs  3.375 MB  [unchanged]
+
+# Name,   Type, SubType,  Offset,   Size,     Flags
+nvs,      data, nvs,      0x9000,   0x5000,
+otadata,  data, ota,      0xe000,   0x2000,
+app0,     app,  ota_0,    0x10000,  0x4A0000,
+app1,     app,  ota_1,    0x4B0000, 0x4A0000,
+tiles,    data, 0x83,     0x950000, 0x340000,
+spiffs,   data, spiffs,   0xC90000, 0x360000,
+coredump, data, coredump, 0xFF0000, 0x10000,
