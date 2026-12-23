@@ -24191,6 +24191,9 @@ static void openSoundPickerCb(lv_event_t* e);      // defined with the chooser, 
 static void calibrateBatteryCb(lv_event_t* e);   // defined with the battery helpers below
 static uint16_t batteryEmptyMv();                 // ...and these two ("Empty at")
 static void batteryEmptySet(uint8_t step);
+static uint16_t batteryMvSampled();               // ...and for the page's reading line
+static uint16_t batteryFullMv();
+static bool batteryFullCalibrated();
 // Keyboards whose backlight takes a level, not just on/off: the T-Deck's C3 keyboard
 // and the ThinkNode M9's controller (duty register 0x02, #664).
 #if defined(HAS_TDECK_KEYBOARD) || defined(HAS_M9_KEYBOARD)
@@ -25432,6 +25435,20 @@ static void buildBatteryPage() {
     lv_obj_add_event_cb(b, calibrateBatteryCb, LV_EVENT_SHORT_CLICKED, nullptr);
     lv_obj_add_event_cb(b, calibrateBatteryCb, LV_EVENT_LONG_PRESSED, nullptr);
     setNote(c, "Tap with a full battery to call its voltage 100%. Hold to go back to the default.");
+    {
+      // What the percentage is worked out from, so a reading that doesn't move shows here.
+      const uint16_t now_mv = batteryMvSampled();
+      const uint16_t full_mv = batteryFullMv();
+      char b[96];
+      if (now_mv)
+        snprintf(b, sizeof b, TR("Reading %u.%02u V now; 100%% is %u.%02u V (%s)."),
+                 (unsigned)(now_mv / 1000), (unsigned)((now_mv % 1000) / 10),
+                 (unsigned)(full_mv / 1000), (unsigned)((full_mv % 1000) / 10),
+                 batteryFullCalibrated() ? TR("calibrated") : TR("default"));
+      else
+        snprintf(b, sizeof b, "%s", TR("No battery reading."));
+      setNote(c, b);
+    }
 #if CAP_BATT_EMPTY_PICK
     {
       static const char* const empties[] = { "3.3 V", "3.4 V", "3.5 V", "3.6 V" };
@@ -31433,7 +31450,7 @@ static int s_home_chart_max_y = 10;
 // V4 keep its prior direct read.
 
 // User-calibrated "full" voltage (the reading captured when the pack was fully
-// charged) = 100%. 0 = use the 4200 mV default Li-ion full point. Lets custom
+// charged) = 100%. 0 = the default full point (kBattFullDefaultMv). Lets custom
 // packs / builds read 100%. Cached so the per-tick % calc doesn't hit NVS;
 // updated in place by the Calibrate-battery action.
 static uint16_t s_batt_full_mv = 0;
@@ -31441,12 +31458,24 @@ static bool     s_batt_full_loaded = false;
 // No single cell rests above this, high-voltage packs included. A reading past it is
 // the charger's rail (the T-Deck Pro shows 4.8-4.9 V on USB), so it is never a "full".
 static const uint16_t kBattFullMaxMv = 4400;
+// The voltage that reads 100% before any calibration. The ThinkNode M9 charges its cell to
+// 4.35 V (U6 is an LGS4056HDA-4.35, a high-voltage Li-ion charger): at 4.2 V everything from
+// 4.35 V down to 4.2 V read 100%, a good part of the pack (#315 on the app's tracker).
+#if defined(HAS_THINKNODE_M9)
+static const uint16_t kBattFullDefaultMv = 4350;
+#else
+static const uint16_t kBattFullDefaultMv = 4200;
+#endif
 static uint16_t batteryFullMv() {
   if (!s_batt_full_loaded) { s_batt_full_mv = touchPrefsGetBattFullMv(); s_batt_full_loaded = true; }
   // A calibration taken on USB before the guard in calibrateBatteryCb stored the charger's
   // rail as 100%, so a full pack resting at 4.18 V read about 60%. Fall back to the default.
-  if (s_batt_full_mv > kBattFullMaxMv) return 4200;
-  return s_batt_full_mv ? s_batt_full_mv : 4200;
+  if (s_batt_full_mv > kBattFullMaxMv) return kBattFullDefaultMv;
+  return s_batt_full_mv ? s_batt_full_mv : kBattFullDefaultMv;
+}
+static bool batteryFullCalibrated() {
+  (void)batteryFullMv();   // loads it
+  return s_batt_full_mv && s_batt_full_mv <= kBattFullMaxMv;
 }
 // The voltage that reads 0%: 3.3 V, or up to 3.6 V for a pack that shuts down before
 // 3.3 V (a T-Deck Pro reported 30% at its 3.6 V cut-off). Cached like the full point.
