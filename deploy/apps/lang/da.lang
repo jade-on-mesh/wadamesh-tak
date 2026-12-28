@@ -1,7 +1,7 @@
 # wadamesh language file
 # canonical source - translators: edit this file and PR it
 # code: da
-# ver: 39
+# ver: 40
 # name: Dansk
 # base: en
 # translators: chmadkk (GitHub)
@@ -2982,3 +2982,15 @@ Fast	Hurtig
 Full brightness	Fuld lysstyrke
 Flashes at full brightness, whatever the screen is set to.	Blinker med fuld lysstyrke, uanset skærmens indstilling.
 Try the flash	Prøv blinket
+
+# MeshPager X2: typing with the D-pad
+Arrows pick a key, OK types it, hold OK for a space. Back deletes, hold Back to finish.	Pilene vælger en tast, OK skriver den, hold OK for mellemrum. Tilbage sletter, hold Tilbage for at afslutte.
+Move the map	Flyt kortet
+Map pan: arrows move the map, OK zooms in, hold OK zooms out, Back stops	Flyt kort: pilene flytter kortet, OK zoomer ind, hold OK for at zoome ud, Tilbage stopper
+Unscoped	Uden område
+Region (#tag). Blank = default, * = unscoped.	Region (#tag). Tom = standard, * = uden område.
+Time zone set to Custom: UTC%+d h, no summer time	Tidszone sat til Custom: UTC%+d t, ingen sommertid
+Changing it switches the time zone to Custom (UTC offset), which has no summer time.	En ændring skifter tidszonen til Custom (UTC offset), som ikke har sommertid.
+Lock (or press the power key)	Lås (eller tryk på tænd/sluk)
+double-press power to unlock	tryk to gange på tænd/sluk for at låse op
+Locks when screen off\n(double-press power to unlock)	Låser når skærmen slukker\n(tryk to gange på tænd/sluk for at låse op)

@@ -1,7 +1,7 @@
 # wadamesh language file
 # canonical source - translators: edit this file and PR it
 # code: ro
-# ver: 39
+# ver: 40
 # name: Română
 # base: ro
 Connect to Wi-Fi to download the emoji pack.	Conectează-te la Wi-Fi pentru a descărca pachetul de emoji.
@@ -2946,3 +2946,15 @@ Fast	Rapid
 Full brightness	Luminozitate maximă
 Flashes at full brightness, whatever the screen is set to.	Clipeşte la luminozitate maximă, oricare ar fi setarea ecranului.
 Try the flash	Încearcă clipirea
+
+# MeshPager X2: typing with the D-pad
+Arrows pick a key, OK types it, hold OK for a space. Back deletes, hold Back to finish.	Săgeţile aleg o tastă, OK o scrie, ţine OK pentru spaţiu. Înapoi şterge, ţine Înapoi pentru a termina.
+Move the map	Mută harta
+Map pan: arrows move the map, OK zooms in, hold OK zooms out, Back stops	Mutarea hărții: săgețile mută harta, OK mărește, ține apăsat OK pentru micșorare, Înapoi oprește
+Unscoped	Fără domeniu
+Region (#tag). Blank = default, * = unscoped.	Regiune (#tag). Gol = implicit, * = fără domeniu.
+Time zone set to Custom: UTC%+d h, no summer time	Fus orar setat pe Custom: UTC%+d h, fără ora de vară
+Changing it switches the time zone to Custom (UTC offset), which has no summer time.	Schimbarea trece fusul orar pe Custom (UTC offset), care nu are ora de vară.
+Lock (or press the power key)	Blochează (sau apasă butonul de pornire)
+double-press power to unlock	apasă de două ori pornirea pentru deblocare
+Locks when screen off\n(double-press power to unlock)	Se blochează când ecranul se stinge\n(apasă de două ori pornirea pentru deblocare)

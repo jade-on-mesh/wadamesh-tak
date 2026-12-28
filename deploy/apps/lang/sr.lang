@@ -1,7 +1,7 @@
 # wadamesh language file
 # canonical source - translators: edit this file and PR it
 # code: sr
-# ver: 39
+# ver: 40
 # name: Српски
 # base: sr
 Connect to Wi-Fi to download the emoji pack.	Повежите се на Wi-Fi да бисте преузели пакет емоџија.
@@ -2945,3 +2945,15 @@ Fast	Брзо
 Full brightness	Пуна осветљеност
 Flashes at full brightness, whatever the screen is set to.	Бљешти пуном осветљеношћу, ма како да је екран подешен.
 Try the flash	Испробај бљесак
+
+# MeshPager X2: typing with the D-pad
+Arrows pick a key, OK types it, hold OK for a space. Back deletes, hold Back to finish.	Стрелице бирају тастер, OK га куца, задржи OK за размак. Назад брише, задржи Назад за крај.
+Move the map	Помери мапу
+Map pan: arrows move the map, OK zooms in, hold OK zooms out, Back stops	Померање мапе: стрелице померају мапу, OK увећава, задржи OK за умањење, Назад завршава
+Unscoped	Без опсега
+Region (#tag). Blank = default, * = unscoped.	Регион (#таг). Празно = подразумевано, * = без опсега.
+Time zone set to Custom: UTC%+d h, no summer time	Временска зона је Custom: UTC%+d ч, без летњег времена
+Changing it switches the time zone to Custom (UTC offset), which has no summer time.	Промена пребацује временску зону на Custom (UTC offset), која нема летње време.
+Lock (or press the power key)	Закључај (или притисни дугме за напајање)
+double-press power to unlock	притисни напајање двапут за откључавање
+Locks when screen off\n(double-press power to unlock)	Закључава се кад се екран угаси\n(притисни напајање двапут за откључавање)

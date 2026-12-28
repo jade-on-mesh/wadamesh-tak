@@ -156,10 +156,10 @@
     {
       "id": "mecp",
       "name": "MECP",
-      "ver": "1.2",
+      "ver": "1.3",
       "cat": "comms",
       "sub": "emergency",
-      "released": "2026-12-14",
+      "released": "2026-12-26",
       "desc": "Emergency messages in MECP code: pick severity and codes, add people and position, post to a channel. Decodes MECP lines into words. Code table: MECP by xiang-dev-1, CC BY 4.0.",
       "requires": "sdk_ext",
       "seed": false
@@ -199,6 +199,105 @@
       "seed": false
     },
     {
+      "id": "g3d_dots",
+      "name": "Dot Chase 3D",
+      "ver": "1.0",
+      "cat": "games",
+      "sub": "arcade",
+      "released": "2026-12-27",
+      "desc": "Eat every dot in a 3D maze before the ghosts get you.",
+      "icon": "game",
+      "seed": false
+    },
+    {
+      "id": "g3d_maze",
+      "name": "Maze 3D",
+      "ver": "1.0",
+      "cat": "games",
+      "sub": "puzzle",
+      "released": "2026-12-27",
+      "desc": "Find the keys, then the way out, in a maze seen from inside.",
+      "icon": "game",
+      "seed": false
+    },
+    {
+      "id": "g3d_crypt",
+      "name": "Crypt 3D",
+      "ver": "1.0",
+      "cat": "games",
+      "sub": "strategy",
+      "released": "2026-12-27",
+      "desc": "Go down through the crypt, fight monsters and bring back the crown.",
+      "icon": "game",
+      "seed": false
+    },
+    {
+      "id": "g3d_race",
+      "name": "Road Race 3D",
+      "ver": "1.0",
+      "cat": "games",
+      "sub": "arcade",
+      "released": "2026-12-27",
+      "desc": "Overtake everyone before the finish line on a winding road.",
+      "icon": "game",
+      "seed": false
+    },
+    {
+      "id": "g3d_stars",
+      "name": "Star Patrol 3D",
+      "ver": "1.0",
+      "cat": "games",
+      "sub": "arcade",
+      "released": "2026-12-27",
+      "desc": "Fly through space, shoot what comes at you and beat the big ship.",
+      "icon": "game",
+      "seed": false
+    },
+    {
+      "id": "g3d_blocks",
+      "name": "Block Drop 3D",
+      "ver": "1.0",
+      "cat": "games",
+      "sub": "puzzle",
+      "released": "2026-12-27",
+      "desc": "Turn and drop solid blocks into a deep well and clear the rows.",
+      "icon": "game",
+      "seed": false
+    },
+    {
+      "id": "g3d_slots",
+      "name": "Lucky Reels 3D",
+      "ver": "1.0",
+      "cat": "games",
+      "sub": "cards",
+      "released": "2026-12-27",
+      "desc": "A slot machine with round reels, nudges and pretend coins.",
+      "icon": "game",
+      "seed": false
+    },
+    {
+      "id": "g3d_penny",
+      "name": "Penny Pusher 3D",
+      "ver": "1.0",
+      "cat": "games",
+      "sub": "arcade",
+      "released": "2026-12-27",
+      "desc": "Drop coins so the pusher tips prizes over the edge.",
+      "icon": "game",
+      "seed": false
+    },
+    {
+      "id": "g3d_smack",
+      "name": "Smack a Node 3D",
+      "ver": "1.0",
+      "cat": "games",
+      "sub": "arcade",
+      "released": "2026-12-27",
+      "desc": "Nodes pop up out of their holes: smack them before they get away.",
+      "icon": "game",
+      "seed": false
+    },
+    {
       "id": "ebook",
       "name": "Ebook",
       "ver": "2.0.1",
@@ -219,6 +318,18 @@
       "released": "2026-11-25",
       "requires": "https",
       "desc": "A client for cyberspace.online: cIRC rooms, C-Mail and the Feed. Scroll, read and reply, over https with your own account. Needs beta_103 or later.",
+      "icon": "message",
+      "seed": false
+    },
+    {
+      "id": "enigma",
+      "name": "Enigma",
+      "ver": "1.0",
+      "cat": "comms",
+      "sub": "communities",
+      "released": "2026-12-27",
+      "desc": "A chat for your private channel, enciphered on a simulated Enigma machine.",
+      "requires": "sdk_ext",
       "icon": "message",
       "seed": false
     },
@@ -625,6 +736,50 @@
       "seed": false
     },
     {
+      "id": "sudoku",
+      "name": "Sudoku",
+      "ver": "1.0",
+      "cat": "games",
+      "sub": "puzzle",
+      "released": "2026-12-27",
+      "desc": "Sudoku on four levels with notes, hints, ranks and badges, keeping your game while the app is closed.",
+      "icon": "game",
+      "seed": false
+    },
+    {
+      "id": "wordsearch",
+      "name": "Word search",
+      "ver": "1.0",
+      "cat": "games",
+      "sub": "puzzle",
+      "released": "2026-12-27",
+      "desc": "Find the hidden words in a new grid every time, with themes to unlock, ranks and badges.",
+      "icon": "game",
+      "seed": false
+    },
+    {
+      "id": "minesweeper",
+      "name": "Minesweeper",
+      "ver": "1.0",
+      "cat": "games",
+      "sub": "puzzle",
+      "released": "2026-12-27",
+      "desc": "Open every square that isn't a mine, with shields to save you, ranks and badges.",
+      "icon": "game",
+      "seed": false
+    },
+    {
+      "id": "fourinarow",
+      "name": "Four in a row",
+      "ver": "1.0",
+      "cat": "games",
+      "sub": "strategy",
+      "released": "2026-12-27",
+      "desc": "Get four discs in a line before the device does, with four opponents, ranks and badges.",
+      "icon": "game",
+      "seed": false
+    },
+    {
       "id": "meshcache",
       "name": "Mesh Cache",
       "ver": "1.1",
@@ -697,10 +852,10 @@
     {
       "id": "calendar",
       "name": "Calendar",
-      "ver": "1.0",
+      "ver": "1.1",
       "cat": "utils",
       "sub": "tasks",
-      "released": "2026-12-18",
+      "released": "2026-12-25",
       "desc": "A classic red-and-white month calendar with notes on any day.",
       "requires": "sdk_ext",
       "icon": "list",
@@ -709,10 +864,10 @@
     {
       "id": "period",
       "name": "Period tracker",
-      "ver": "1.0",
+      "ver": "1.1",
       "cat": "utils",
       "sub": "tasks",
-      "released": "2026-12-18",
+      "released": "2026-12-25",
       "desc": "Mark period days on a month calendar and see an estimate of the next one. Stays on your device.",
       "requires": "sdk_ext",
       "icon": "person",
@@ -721,10 +876,10 @@
     {
       "id": "mhmap",
       "name": "Maidenhead Map",
-      "ver": "1.0",
+      "ver": "1.1",
       "cat": "outdoor",
       "sub": "mapping",
-      "released": "2026-12-18",
+      "released": "2026-12-25",
       "desc": "Your Maidenhead locator, with the grid drawn over the map.",
       "requires": "sdk_ext",
       "icon": "map",
@@ -733,10 +888,10 @@
     {
       "id": "meshturf",
       "name": "Mesh Turf",
-      "ver": "0.8",
+      "ver": "0.9",
       "cat": "games",
       "sub": "strategy",
-      "released": "2026-12-19",
+      "released": "2026-12-25",
       "desc": "A small-group game on your private channel: capture real-world zones for RED or BLUE by visiting surprise pins.",
       "requires": "sdk_ext",
       "icon": "compass",
@@ -745,10 +900,10 @@
     {
       "id": "meshpet",
       "name": "Mesh Pet",
-      "ver": "1.4",
+      "ver": "1.5",
       "cat": "games",
       "sub": "arcade",
-      "released": "2026-12-18",
+      "released": "2026-12-25",
       "desc": "A little creature that lives on the packets your radio hears.",
       "requires": "sdk_ext",
       "icon": "game",
@@ -757,13 +912,25 @@
     {
       "id": "sharecal",
       "name": "Shared Calendar",
-      "ver": "1.0",
+      "ver": "1.1",
       "cat": "utils",
       "sub": "tasks",
-      "released": "2026-12-19",
+      "released": "2026-12-25",
       "desc": "The red-and-white calendar, plus sending single events to your family or team on a private channel, to add or reject.",
       "requires": "sdk_ext",
       "icon": "group",
+      "seed": false
+    },
+    {
+      "id": "meshlog",
+      "name": "Meshlog",
+      "ver": "1.0",
+      "cat": "comms",
+      "sub": "communities",
+      "released": "2026-12-25",
+      "desc": "Ham radio log book: work stations on #qrz and colour in the grid map.",
+      "requires": "sdk_ext",
+      "icon": "map",
       "seed": false
     },
     {
@@ -823,6 +990,19 @@
       "desc": "Text editor with search and Lua colouring, for files in its own folder.",
       "requires": "sdk_ext",
       "icon": "list",
+      "seed": false
+    },
+    {
+      "id": "meshreach",
+      "name": "MeshReach",
+      "ver": "1.2",
+      "cat": "diag",
+      "sub": "connectivity",
+      "released": "2026-12-22",
+      "radio": "own",
+      "desc": "Monitor repeater reachability while travelling, with GPS coverage logs and optional trip reports.",
+      "requires": "sdk_ext",
+      "icon": "radio",
       "seed": false
     }
   ]

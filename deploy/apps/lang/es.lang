@@ -1,7 +1,7 @@
 # wadamesh language file
 # canonical source - translators: edit this file and PR it
 # code: es
-# ver: 39
+# ver: 40
 # name: Español
 # base: es
 Connect to Wi-Fi to download the emoji pack.	Conéctate a Wi-Fi para descargar el paquete de emojis.
@@ -2945,3 +2945,15 @@ Fast	Rápido
 Full brightness	Brillo máximo
 Flashes at full brightness, whatever the screen is set to.	Destella con el brillo máximo, sea cual sea el de la pantalla.
 Try the flash	Probar el destello
+
+# MeshPager X2: typing with the D-pad
+Arrows pick a key, OK types it, hold OK for a space. Back deletes, hold Back to finish.	Las flechas eligen una tecla, OK la escribe, mantén OK para un espacio. Atrás borra, mantén Atrás para terminar.
+Move the map	Mover el mapa
+Map pan: arrows move the map, OK zooms in, hold OK zooms out, Back stops	Mover el mapa: las flechas mueven el mapa, OK acerca, mantén OK para alejar, Atrás termina
+Unscoped	Sin ámbito
+Region (#tag). Blank = default, * = unscoped.	Región (#tag). Vacío = predeterminado, * = sin ámbito.
+Time zone set to Custom: UTC%+d h, no summer time	Zona horaria en Custom: UTC%+d h, sin horario de verano
+Changing it switches the time zone to Custom (UTC offset), which has no summer time.	Al cambiarlo, la zona horaria pasa a Custom (UTC offset), que no tiene horario de verano.
+Lock (or press the power key)	Bloquear (o pulsa el botón de encendido)
+double-press power to unlock	pulsa dos veces el encendido para desbloquear
+Locks when screen off\n(double-press power to unlock)	Se bloquea al apagar la pantalla\n(pulsa dos veces el encendido para desbloquear)

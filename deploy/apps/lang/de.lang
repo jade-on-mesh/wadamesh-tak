@@ -1,7 +1,7 @@
 # wadamesh language file
 # canonical source - translators: edit this file and PR it
 # code: de
-# ver: 39
+# ver: 40
 # name: Deutsch
 # base: de
 Connect to Wi-Fi to download the emoji pack.	Verbinde dich mit WLAN, um das Emoji-Paket herunterzuladen.
@@ -230,6 +230,7 @@ Contact gone	Kontakt weg
 Contact missing	Kontakt fehlt
 Contact shared	Kontakt geteilt
 Contacts	Kontakte
+Changing it switches the time zone to Custom (UTC offset), which has no summer time.	Eine Änderung stellt die Zeitzone auf Custom (UTC offset) um; diese kennt keine Sommerzeit.
 Contacts are on internal flash - the SD card did not mount at boot. Re-seat the card and reboot.	Kontakte liegen im internen Flash - die SD-Karte wurde beim Start nicht eingebunden. Karte neu einsetzen und neu starten.
 Contacts are on internal flash.	Kontakte liegen im internen Flash.
 Contacts are saved to the SD card.	Kontakte werden auf der SD-Karte gespeichert.
@@ -908,6 +909,7 @@ Time offset: %+d h	Zeitversatz: %+d h
 Time range (hours ago)	Zeitbereich (Stunden her)
 Time zone	Zeitzone
 Time zone: %s	Zeitzone: %s
+Time zone set to Custom: UTC%+d h, no summer time	Zeitzone auf Custom gestellt: UTC%+d h, ohne Sommerzeit
 Tip: you can scan for networks in Settings → Network after setup.	Tipp: Nach der Einrichtung in Einstellungen → Netzwerk scannen.
 Today	Heute
 Toggle GPS	GPS umschalten
@@ -1592,7 +1594,7 @@ Chosen contacts only	Chosen contacts only
 Community preset	Community-Voreinstellung
 Connected to %s	Connected to %s
 Contacts are on internal flash: the SD card did not mount at boot. Re-seat the card and restart.	Contacts are on internal flash: the SD card did not mount at boot. Re-seat the card and restart.
-Custom UTC offset	Custom UTC offset
+Custom UTC offset	Eigener UTC-Versatz
 Direct messages	Direct messages
 Double-tap SPACE to cycle through English and the layouts you turn on.	Double-tap SPACE to cycle through English and the layouts you turn on.
 Encryption	Encryption
@@ -1719,7 +1721,6 @@ Until	Until
 Up to date (beta_%d)	Up to date (beta_%d)
 Update available: beta_%d\nYou have beta_%d. Get it at flasher.wadamesh.com.	Update available: beta_%d\nYou have beta_%d. Get it at flasher.wadamesh.com.
 Update available: beta_%d\nYou have beta_%d. Install it below.	Update available: beta_%d\nYou have beta_%d. Install it below.
-Used only when the time zone is Custom (UTC offset).	Used only when the time zone is Custom (UTC offset).
 Wallpaper	Wallpaper
 When Contacts is full	When Contacts is full
 Wi-Fi is off.	Wi-Fi is off.
@@ -2945,3 +2946,13 @@ Fast	Schnell
 Full brightness	Volle Helligkeit
 Flashes at full brightness, whatever the screen is set to.	Blinkt mit voller Helligkeit, egal wie hell der Bildschirm eingestellt ist.
 Try the flash	Blinken testen
+
+# MeshPager X2: typing with the D-pad
+Arrows pick a key, OK types it, hold OK for a space. Back deletes, hold Back to finish.	Pfeile wählen eine Taste, OK tippt sie, OK halten für Leerzeichen. Zurück löscht, Zurück halten zum Beenden.
+Move the map	Karte verschieben
+Map pan: arrows move the map, OK zooms in, hold OK zooms out, Back stops	Karte verschieben: Pfeile bewegen die Karte, OK zoomt hinein, OK halten zoomt hinaus, Zurück beendet
+Unscoped	Ohne Bereich
+Region (#tag). Blank = default, * = unscoped.	Region (#Tag). Leer = Standard, * = ohne Bereich.
+Lock (or press the power key)	Sperren (oder Ein/Aus drücken)
+double-press power to unlock	Ein/Aus zweimal drücken zum Entsperren
+Locks when screen off\n(double-press power to unlock)	Sperrt bei Bildschirm aus\n(Ein/Aus zweimal drücken zum Entsperren)

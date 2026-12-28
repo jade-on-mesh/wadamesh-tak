@@ -197,6 +197,7 @@ static void* wadaMp3Scratch() { return s_wada_mp3_scratch; }
 #include "UsbFilesPaint.h"      // host-tested: how often the USB Files screen repaints (e-paper)
 #include "SenderExtField.h"   // host-tested split/rejoin of a sender across the two on-disk fields
 #include "Constellation.h"    // the Constellation screensaver (drawing only; the mesh side is in this file)
+#include "../helpers/TimeZones.h"     // the Custom zone id the offset stepper switches to (#1019); every board
 #if CAP_CITY_LOCATOR
 #include "../helpers/CityLocator.h"   // host-tested: which city limits the GPS fix is inside
 // The city the last confirmed GPS fix is inside ("" = outside every place, or
@@ -275,6 +276,9 @@ static_assert(ChannelSenderSplit::kMaxWireName >= (size_t)UITask::MAX_SENDER_NAM
   #if defined(HAS_ATTAKY_MESH_MOTOR)
     #include <AttakyMeshSeriesHaptic.h>
   #endif
+  #if defined(MPX2_KEYS)
+    #include <MeshPagerX2Keys.h>
+  #endif
   #include "KeyboardLayouts.h"
   #include "i18n.h"
   #include "emoji_data.h"     // baked Noto colour-emoji glyphs (emojiGlyphLookup)
@@ -317,6 +321,8 @@ static_assert(ChannelSenderSplit::kMaxWireName >= (size_t)UITask::MAX_SENDER_NAM
     #endif
   #elif defined(HAS_CROWPANEL_P4_101)
     #include <EK79007Display.h>              // EK79007 MIPI-DSI IPS, 1024x600, on the CrowPanel P4 10.1
+  #elif defined(HAS_MESHPAGER_X2)
+    #include <MeshPagerX2Display.h>              // SPI TFT, panel values in MeshPagerX2Config.h
   #else
     #include <helpers/ui/ST7789LCDDisplay.h>
   #endif
@@ -413,6 +419,8 @@ static_assert(ChannelSenderSplit::kMaxWireName >= (size_t)UITask::MAX_SENDER_NAM
     extern DISPLAY_CLASS display;            // RM69A10Display (AMOLED) or HI8561Display (LCD) — set in CMakeLists
   #elif defined(HAS_CROWPANEL_P4_101)
     extern DISPLAY_CLASS display;            // EK79007Display
+  #elif defined(HAS_MESHPAGER_X2)
+    extern MeshPagerX2Display display;
   #else
     extern ST7789LCDDisplay display;
   #endif
@@ -795,7 +803,10 @@ static uint32_t COLOR_PANEL         = kNightPalette.panel;
 // Runtime-themeable accent (Settings -> Accent colour). NOT constexpr: the picker
 // rewrites these live and they're reloaded from the saved pref at boot. Every
 // accent site reads them through lv_color_hex(), so one write re-themes the UI.
-uint32_t COLOR_ACCENT       = 0x15B6A6;  // WADAMESH brand teal (default; the logo dots)
+#ifndef TOUCH_DEFAULT_ACCENT   // a build without TouchPrefsStore.h (the web host's own prefs)
+  #define TOUCH_DEFAULT_ACCENT 0x15B6A6u
+#endif
+uint32_t COLOR_ACCENT       = TOUCH_DEFAULT_ACCENT;  // WADAMESH brand teal (default; the logo dots), per board
 uint32_t COLOR_ACCENT_PRESS = 0x0D766B;  // darker brand teal (default)
 static uint32_t COLOR_ON_ACCENT = kNightPalette.text;
 static uint32_t COLOR_ON_STATUS_OK = kNightPalette.text;
@@ -2772,25 +2783,44 @@ static void uiVibrateSlot(int slot, int style = -1) {
 }
 #endif
 
-#if defined(HAS_WIO_TRACKER_L2)
+#if defined(HAS_WIO_TRACKER_L2) || defined(HAS_MESHPAGER_X2)
 // Wio Tracker L2: ES8311 codec + class-D amp (WioTrackerL2Audio.cpp in the variant). Same
 // three chime patterns as the T-Deck. The codec and amp are switched on this task and the
-// I2S writes run on a worker; UITask::loop() calls wioL2AudioService() to switch them off
+// I2S writes run on a worker; UITask::loop() calls varAudioService() to switch them off
 // again. Loudness is the codec's volume register, from the volume pref.
+// The MeshPager X2 has the same ES8311 + class-D amp path in its own variant driver
+// (MeshPagerX2Audio, on I2C1 and its expander), with the same API: these wrappers let
+// every call site below serve both boards.
+#if defined(HAS_WIO_TRACKER_L2)
 #include <WioTrackerL2Audio.h>
+static inline bool varAudioPlay(const uint16_t* f, const uint16_t* d, uint8_t n, uint8_t v) { return wioL2AudioPlay(f, d, n, v); }
+static inline void varAudioService() { wioL2AudioService(); }
+static inline bool varAudioBusy() { return wioL2AudioBusy(); }
+static inline bool varAudioStreamBegin(uint32_t r, uint8_t v) { return wioL2AudioStreamBegin(r, v); }
+static inline bool varAudioStreamWrite(const int16_t* s, size_t n) { return wioL2AudioStreamWrite(s, n); }
+static inline void varAudioStreamEnd() { wioL2AudioStreamEnd(); }
+#else
+#include <MeshPagerX2Audio.h>
+static inline bool varAudioPlay(const uint16_t* f, const uint16_t* d, uint8_t n, uint8_t v) { return mpx2AudioPlay(f, d, n, v); }
+static inline void varAudioService() { mpx2AudioService(); }
+static inline bool varAudioBusy() { return mpx2AudioBusy(); }
+static inline bool varAudioStreamBegin(uint32_t r, uint8_t v) { return mpx2AudioStreamBegin(r, v); }
+static inline bool varAudioStreamWrite(const int16_t* s, size_t n) { return mpx2AudioStreamWrite(s, n); }
+static inline void varAudioStreamEnd() { mpx2AudioStreamEnd(); }
+#endif
 static void l2PlayNotifySlot(int slot) {
   if (tileFetchPendingLoad() > 0) return;      // don't fight the Wi-Fi/tile DMA buffers
   const uint8_t pct = touchPrefsGetSoundVolume();
-  if (pct == 0 || wioL2AudioBusy()) return;    // already chiming -- don't stack
+  if (pct == 0 || varAudioBusy()) return;    // already chiming -- don't stack
   if (slot == TOUCH_SND_MEN) {                 // @-mention: bright 3-note rising arpeggio
     static const uint16_t f[] = {1318, 1760, 2349}, d[] = {70, 70, 130};   // E6 A6 D7
-    wioL2AudioPlay(f, d, 3, pct);
+    varAudioPlay(f, d, 3, pct);
   } else if (slot == TOUCH_SND_DM) {           // direct message: distinct rising fifth
     static const uint16_t f[] = {1047, 1568}, d[] = {90, 120};             // C6 G6
-    wioL2AudioPlay(f, d, 2, pct);
+    varAudioPlay(f, d, 2, pct);
   } else {                                     // message: the original two-note chime
     static const uint16_t f[] = {880, 1318}, d[] = {90, 110};              // A5 E6
-    wioL2AudioPlay(f, d, 2, pct);
+    varAudioPlay(f, d, 2, pct);
   }
 }
 #endif
@@ -2901,7 +2931,7 @@ static inline void uiPlaySlot(int slot) {
   maxPlayNotifySlot(slot);
 #elif defined(HAS_TDISPLAY_P4)
   p4PlayNotifySlot(slot);                // ES8311 codec chimes (same patterns as the T-Deck)
-#elif defined(HAS_WIO_TRACKER_L2)
+#elif defined(HAS_WIO_TRACKER_L2) || defined(HAS_MESHPAGER_X2)
   l2PlayNotifySlot(slot);                // ES8311 codec chimes (same patterns as the T-Deck)
 #elif defined(TLORA_PAGER)
   pagerPlayNotifySlot(slot);
@@ -3710,7 +3740,14 @@ static inline lv_coord_t chatHeadFootY() {
 #endif
 }
 static inline lv_coord_t chatScreenH()   { return lv_disp_get_ver_res(nullptr) - chatContentTop(); }
+#if defined(HAS_MESHPAGER_X2) || defined(MPX2_KEYS)
+// The X2's panel is landscape by nature, but its keyboard is not rotated: it keeps the
+// portrait height (kbApplyLayoutForRotation), 10 px more than half the screen, so with
+// half the screen assumed here the composer sat partly under the keys.
+static inline lv_coord_t chatKbH()       { return kbPortraitH(); }
+#else
 static inline lv_coord_t chatKbH()       { return chatLandscape() ? (lv_disp_get_ver_res(nullptr) / 2) : kbPortraitH(); }
+#endif
 // The message list spans the FULL height under the header down to the screen bottom
 // (or the keyboard top) — the composer FLOATS over its lower edge with a transparent
 // row, and p.msgs carries a bottom inset == s_comp_h so the newest bubble rests just
@@ -3973,10 +4010,21 @@ static lv_indev_drv_t s_nav_keypad_drv;
 static bool s_kbd_nav = true;
 #endif
 
+#if defined(MPX2_KEYS)
+// MeshPager X2: no touch and no keyboard, so the six expander keys (directions,
+// Confirm, Return) are the only input and nav is always on. Same CAP_KEYPAD_NAV
+// "secondary indev" path and the same three symbols as the M9 and the Attaky,
+// fed by mpx2NavPump().
+static bool           s_kbd_nav        = true;
+static bool           s_tb_nav         = false;  // no trackball: read by the shared nav-rebuild gate, never set
+static lv_indev_drv_t s_nav_keypad_drv;
+#endif
+
 // Touchscreen-only boards whose only focus-group driver is a Bluetooth keyboard
 // (the Attaky's D-pad drives its own group): bleKbdUiTick() turns s_kbd_nav on
 // while a keyboard is connected. Off, the group stays empty and shows nothing.
-#if CAP_EXT_KEYBOARD && !CAP_KEYBOARD && !defined(ATTAKY_MESH_SERIES)
+// (meshpager_x2 is not touchscreen-only: its own keys own the group, like the Attaky's.)
+#if CAP_EXT_KEYBOARD && !CAP_KEYBOARD && !defined(ATTAKY_MESH_SERIES) && !defined(MPX2_KEYS)
 #define BLE_KBD_OWNS_NAV 1
 #else
 #define BLE_KBD_OWNS_NAV 0
@@ -11604,8 +11652,10 @@ static void kbShowRotateArrows(bool show) {
 // the two pointers is null-guarded, so leaving them null is enough to remove
 // the buttons everywhere — the same pattern the retired s_kb_alt_btn uses.
 // The SenseCAP Indicator's square 480x480 panel does not rotate either.
+// The MeshPager X2 (MPX2_KEYS) is fixed landscape and walks its keys with the D-pad:
+// the arrows would only be two more focus stops in front of the keyboard.
 #if !defined(HAS_WIO_TRACKER_L2) && !defined(HAS_CROWPANEL_35) && !defined(HAS_CROWPANEL_50) && !defined(HAS_CROWPANEL_P4_101) && \
-    !defined(HAS_SENSECAP_INDICATOR)
+    !defined(HAS_SENSECAP_INDICATOR) && !defined(MPX2_KEYS)
 static void kbRotLeftCb(lv_event_t* e) {
   if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
   // Tap the left arrow: rotate landscape that way; tap again returns to portrait.
@@ -11773,9 +11823,19 @@ static void kbMirrorBind(lv_obj_t* real_ta) {
   // lv_layer_top and gets move_foreground'd above the modal — so any tap
   // in the mirror's area was being consumed by the mirror's textarea
   // instead of reaching the Close button just behind it.
-  const lv_coord_t mirror_y = settingsModalIsOpen()
+  lv_coord_t mirror_y = settingsModalIsOpen()
       ? (STATUSBAR_H + 46 + 2)   // below the 46-px modal header
       : (STATUSBAR_H + 2);       // top of screen for chat / non-modal contexts
+  // Never under the keys: on a short landscape panel (the X2's 320x240) the strip below a
+  // modal header reached into the keyboard, which is drawn above it, and hid the very text
+  // being typed. Seeing it beats keeping the header clear while typing.
+  {
+    const lv_coord_t scr_h = lv_disp_get_ver_res(nullptr);
+    const uint8_t rot = effectiveKbRotation();
+    const lv_coord_t kb_h = (rot == LV_DISP_ROT_90 || rot == LV_DISP_ROT_270) ? (scr_h / 2) : kbPortraitH();
+    const lv_coord_t y_max = scr_h - kb_h - KB_MIRROR_STRIP_H - 2;
+    if (mirror_y > y_max) mirror_y = y_max > 0 ? y_max : 0;
+  }
   lv_obj_align(s_kb_mirror_root, LV_ALIGN_TOP_MID, 0, mirror_y);
   lv_obj_clear_flag(g_lv.keyboard, LV_OBJ_FLAG_HIDDEN);
   lv_obj_move_foreground(g_lv.keyboard);
@@ -11954,9 +12014,28 @@ static void chatComposerAutoGrow(LvChatPanel* p) {
   const bool slim = chatComposerSlim();
   const lv_coord_t base_ta = slim ? chatComposerOneLineTaH() : chatComposerBaseH() - chatComposerChromeH();
   if (lines < chatComposerMinLines()) lines = chatComposerMinLines();
+  // With the keys up, the box grows only as far as the header: past that the text box
+  // scrolls inside itself and LVGL keeps the cursor's line in view. On a short screen (the
+  // X2's 240 px) four lines reached above the header while the line being typed sat under
+  // the keys. Never triggers where there is room for every line.
+  const bool kb_up = g_lv.keyboard && !lv_obj_has_flag(g_lv.keyboard, LV_OBJ_FLAG_HIDDEN);
+  const lv_coord_t row_max = chatScreenH() - chatKbH() - KB_BOTTOM_LIFT - CHAT_HDR_H;
+  auto rowFor = [&](int n) -> lv_coord_t {
+    const lv_coord_t t = base_ta + (lv_coord_t)(n - chatComposerMinLines()) * lh;
+    return slim ? chatComposerSlimRowH(t) : t + chatComposerChromeH();
+  };
+  const int lines_full = lines;
+  while (kb_up && lines > chatComposerMinLines() && rowFor(lines) > row_max) --lines;
   const lv_coord_t ta_h = base_ta + (lv_coord_t)(lines - chatComposerMinLines()) * lh;
   const lv_coord_t want = slim ? chatComposerSlimRowH(ta_h) : ta_h + chatComposerChromeH();
-  if (want == s_comp_h && ta_h == s_comp_ta_h) return;   // unchanged → nothing to relayout
+  // Held short and typing at the end: show the last line whole. LVGL scrolls only as far as
+  // the cursor needs, which left the line being typed half under the box's bottom edge.
+  const bool held_short = lines < lines_full;
+  auto showEnd = [&]() {
+    if (held_short && lv_textarea_get_cursor_pos(p->composer_ta) >= (uint32_t)strlen(txt ? txt : ""))
+      lv_obj_scroll_to_y(p->composer_ta, LV_COORD_MAX, LV_ANIM_OFF);
+  };
+  if (want == s_comp_h && ta_h == s_comp_ta_h) { showEnd(); return; }   // unchanged → nothing to relayout
   // Read before the bottom inset changes below: if the newest message was in
   // view, keep it in view. Growing the inset alone left the scroll where it was,
   // so the taller composer covered the last messages (#617; an @-mention wraps
@@ -11985,6 +12064,7 @@ static void chatComposerAutoGrow(LvChatPanel* p) {
   // Grow the bottom inset with the composer so the newest bubble keeps clearing it.
   lv_obj_set_style_pad_bottom(p->msgs, s_comp_h + 6, LV_PART_MAIN);
   if (stick_bottom) chatVirtQueueScroll(p, LV_COORD_MAX);
+  if (held_short) { lv_obj_update_layout(p->composer_ta); showEnd(); }
 #if CHAT_COMP_SPLIT
   chatComposerPlaceButtons(p);   // keep the buttons centred on the grown text box
 #elif CAP_LARGE_SCREEN
@@ -12762,6 +12842,9 @@ static void accentBoxCellCb(lv_event_t* e) {
 }
 static void accentBoxMaybeShow() {
   accentBoxHide();                          // each new keystroke clears the last box
+#if defined(MPX2_KEYS)
+  return;   // a tap target over the field: the X2's keys cannot reach it, it only covered the text
+#endif
   if (!s_accent_popups) return;             // user turned accent popups off in settings
   if (!g_lv.keyboard) return;
   lv_obj_t* ta = lv_keyboard_get_textarea(g_lv.keyboard);
@@ -12844,8 +12927,8 @@ static void accentBoxMaybeShow() {
 }
 
 // ---- @-mention contact picker (issue #42) --------------------------------
-// Typing "@name" in a chat composer pops a list of matching recently-heard
-// chat identities. It is modeled on the accent box: a passive overlay
+// Typing "@name" in a chat composer pops a list of matching names: in a channel,
+// the people who posted there first, then recently-heard chat identities. It is modeled on the accent box: a passive overlay
 // (NAV_SKIP_FLAG) that never steals keyboard-nav focus. Touch or the board's
 // hardware selector replaces the active token with the chosen full name.
 static lv_obj_t* s_mentionbox    = nullptr;
@@ -12899,25 +12982,48 @@ static void mentionNavConfirm() {
 static uint32_t taCpToByte(const char* txt, uint32_t cp_target);
 static uint32_t taByteToCp(const char* txt, uint32_t byte_target);
 
-static int collectRecentMentionNames(char out[][32], int max_num) {
+static bool mentionNameListed(char out[][32], int count, const char* name) {
+  for (int j = 0; j < count; ++j)
+    if (strcasecmp(out[j], name) == 0) return true;
+  return false;
+}
+
+static int collectRecentMentionNames(char out[][32], int max_num, int count = 0) {
   if (!out || max_num <= 0) return 0;
   RecentlyHeardName heard[k_mention_source_max];
   const int heard_n = the_mesh.getRecentlyHeard(heard, k_mention_source_max);
   const uint8_t* self = the_mesh.getSelfPubKey();
-  int count = 0;
   for (int i = 0; i < heard_n && count < max_num; ++i) {
     if (heard[i].type != ADV_TYPE_CHAT || !heard[i].name[0]) continue;
     if (self && memcmp(heard[i].pubkey_prefix, self, sizeof(heard[i].pubkey_prefix)) == 0) continue;
     if (the_mesh.uiIsMeshcomodRecipient(heard[i].pubkey_prefix)) continue;
     if (touchPrefsIsIgnored(heard[i].pubkey_prefix)) continue;
-    bool duplicate = false;
-    for (int j = 0; j < count; ++j) {
-      if (strcasecmp(out[j], heard[i].name) == 0) { duplicate = true; break; }
-    }
-    if (duplicate) continue;
+    if (mentionNameListed(out, count, heard[i].name)) continue;
     strlcpy(out[count++], heard[i].name, 32);
   }
   return count;
+}
+
+// In a channel the people worth mentioning are the ones posting there, who are
+// rarely the latest adverts (#1028): list the channel's recent senders, newest
+// first, then fill up with recently heard names.
+static int collectMentionNamesForChat(char out[][32], int max_num) {
+  if (!out || max_num <= 0) return 0;
+  int count = 0;
+  const int thread = g_lv.task ? g_lv.task->activeThreadIdx() : -1;
+  bool channel = false; uint16_t unread = 0; uint32_t ts = 0; char tname[UITask::MAX_THREAD_NAME + 1];
+  if (thread >= 0 && g_lv.task->getThreadInfo(thread, channel, unread, ts, tname, sizeof tname) && channel) {
+    int idx[128];   // on the stack: only while the picker is built, not 512 B of DRAM for good
+    const int n = g_lv.task->getThreadMessageIndexes(thread, idx, 128, true);
+    for (int i = 0; i < n && count < max_num; ++i) {
+      const UITask::UIMessage* m = g_lv.task->messageAt(idx[i]);
+      if (!m || m->outgoing || !m->sender[0]) continue;
+      if (touchPrefsIsNameIgnored(m->sender)) continue;
+      if (mentionNameListed(out, count, m->sender)) continue;
+      strlcpy(out[count++], m->sender, 32);
+    }
+  }
+  return collectRecentMentionNames(out, max_num, count);
 }
 
 static bool mentionWhitespace(unsigned char c) {
@@ -13018,7 +13124,7 @@ static bool mentionBoxMaybeShow(lv_obj_t* ta) {
   const char* partial = text + token.at + 1;
   const size_t plen = token.caret - token.at - 1;
   char recent[k_mention_source_max][32];
-  const int recent_n = collectRecentMentionNames(recent, k_mention_source_max);
+  const int recent_n = collectMentionNamesForChat(recent, k_mention_source_max);
   int n = 0;
   for (int i = 0; i < recent_n && n < k_mention_max; ++i) {
     if (plen > 0 && strncasecmp(recent[i], partial, plen) != 0) continue;
@@ -13173,9 +13279,10 @@ static void composerFocusCb(lv_event_t* e) {
     if (act && (lv_indev_get_scroll_obj(act) || lv_indev_get_scroll_dir(act) != LV_DIR_NONE)) return;
   }
   auto* p = static_cast<LvChatPanel*>(lv_event_get_user_data(e));
-#if CAP_TOUCH && !CAP_KEYBOARD
+#if (CAP_TOUCH && !CAP_KEYBOARD) || defined(MPX2_KEYS)
   // Opening a chat focuses its composer (nav-group rebuild): bind it, but leave
-  // the keys down so the conversation is readable. A tap (CLICKED) brings them up.
+  // the keys down so the conversation is readable. A tap (CLICKED) brings them up,
+  // and on the X2 so does OK on the composer.
   if (p && p->detail_open) { showKb(p, code == LV_EVENT_CLICKED); noteKbActivity(); }
 #else
   if (p && p->detail_open) { showKb(p); noteKbActivity(); }
@@ -14000,7 +14107,7 @@ static void threadSelectCb(lv_event_t* e) {
 #endif
 }
 
-#if defined(HAS_ATTAKY_MESH_KEYBOARD) || (CAP_EXT_KEYBOARD && !CAP_KEYBOARD)
+#if defined(HAS_ATTAKY_MESH_KEYBOARD) || (CAP_EXT_KEYBOARD && !CAP_KEYBOARD) || defined(MPX2_KEYS)
 // Send the panel composer's text and clear it. Split from the send button's
 // callback so an external keyboard's Enter can reach the same path.
 static void composerSendFromPanel(LvChatPanel* p) {
@@ -15788,7 +15895,7 @@ static void toggleMentionSoundCb(lv_event_t* e) {
   }
 }
 #if defined(HAS_TDECK_GT911) || defined(HAS_TANMATSU) || defined(TLORA_PAGER) || defined(HAS_TDISPLAY_P4) || defined(HAS_TDECK_MAX) || \
-    defined(HAS_WIO_TRACKER_L2) || defined(THINKNODE_M9_BUZZER_PIN)
+    defined(HAS_WIO_TRACKER_L2) || defined(HAS_MESHPAGER_X2) || defined(THINKNODE_M9_BUZZER_PIN)
 // Volume +/- step buttons (user_data = step, e.g. +10 / -10). Clamps 0..100,
 // updates the readout, previews. Simpler + more reliable than a drag slider.
 static lv_obj_t* s_vol_val_lbl = nullptr;
@@ -15926,6 +16033,15 @@ static void settingsFieldFocusCb(lv_event_t* e) {
   // still gets the bind armed here (suppressed, keys stay down) so D-pad nav +
   // module typing keeps working.
   if (code == LV_EVENT_FOCUSED && !lv_indev_get_act() && !externalKeyboardTyping()) return;
+#elif defined(MPX2_KEYS)
+  // MeshPager X2: the same rule, as the D-pad moving onto a field is not asking to type.
+  // OK on it (CLICKED, from the keypad indev) brings the keys up; a Bluetooth keyboard
+  // that is typing still gets the bind.
+#if CAP_EXT_KEYBOARD
+  if (code == LV_EVENT_FOCUSED && !lv_indev_get_act() && !externalKeyboardTyping()) return;
+#else
+  if (code == LV_EVENT_FOCUSED && !lv_indev_get_act()) return;
+#endif
 #endif
   // Belt-and-suspenders: even CLICKED can fire at the tail end of a flick
   // if the touch happened to lift while still on the textarea. Same guard
@@ -20685,6 +20801,8 @@ static void lockOnScreenOffToggleCb(lv_event_t* e) {
                                                     : TR("Locks when screen off\n(press Enter to unlock)");
 #elif defined(HAS_TDECK_GT911)
   const char* unlock_hint = on ? TR("Locks when screen off\n(hold the trackball to unlock)") : TR("Screen-off just dims");
+#elif defined(MPX2_KEYS)
+  const char* unlock_hint = on ? TR("Locks when screen off\n(double-press power to unlock)") : TR("Screen-off just dims");
 #elif defined(HAS_THINKNODE_M9)
   // M9 wording is the double-press from #407, which changed the gesture itself;
   // #409 branched before that and still described the old hold. Its Wio L2 arm
@@ -21232,14 +21350,24 @@ static void timeOffsetLabelRefresh() {
   else          snprintf(b, sizeof b, "%+d h", off);
   lv_label_set_text(s_time_offset_lbl, b);
 }
+static void tzBtnLabelRefresh();
 static void timeOffsetStep(int delta) {
   int off = touchPrefsGetTimeOffsetHours() + delta;
   if (off < -23) off = -23;
   if (off >  23) off =  23;
   touchPrefsSetTimeOffsetHours(off);
+  // The offset only counts in the Custom zone. Stepping it under any other zone used to
+  // change nothing on screen, so people fixed the clock by hand instead and the next
+  // Wi-Fi sync put it back an hour (#1019). Stepping it now means "use this offset".
+  const bool switched = touchPrefsGetTimezone() != TimeZones::CUSTOM;
+  if (switched) touchPrefsSetTimezone((uint8_t)TimeZones::CUSTOM);
   applyTimeOffsetNow();
   timeOffsetLabelRefresh();
-  if (g_lv.task) {
+  if (switched) tzBtnLabelRefresh();
+  if (g_lv.task && switched) {
+    char m[64]; snprintf(m, sizeof m, TR("Time zone set to Custom: UTC%+d h, no summer time"), off);
+    g_lv.task->showAlert(m, 2600);
+  } else if (g_lv.task) {
     char m[28]; snprintf(m, sizeof m, TR("Time offset: %+d h"), off);
     g_lv.task->showAlert(m, 900);
   }
@@ -22274,7 +22402,7 @@ static void buildSoundPage() {
                  toggleLoudAlertsCb);
 #endif
 #if defined(HAS_TDECK_GT911) || defined(HAS_TANMATSU) || defined(TLORA_PAGER) || defined(HAS_TDISPLAY_P4) || defined(HAS_TDECK_MAX) || \
-    defined(HAS_WIO_TRACKER_L2) || defined(THINKNODE_M9_BUZZER_PIN)
+    defined(HAS_WIO_TRACKER_L2) || defined(HAS_MESHPAGER_X2) || defined(THINKNODE_M9_BUZZER_PIN)
     s_vol_val_lbl = setStepperRow(c, "Volume", nullptr, LV_SYMBOL_MINUS, LV_SYMBOL_PLUS,
                                   volumeStepCb, volumeStepCb, (void*)(intptr_t)-10, (void*)(intptr_t)10);
     lv_label_set_text_fmt(s_vol_val_lbl, "%d%%", (int)touchPrefsGetSoundVolume());
@@ -22378,7 +22506,7 @@ static void buildClockPage() {
     lv_obj_t* c = setCard("Time zone");
     lv_obj_t* r = setActionRow(c, UI_ICON_GLOBE, "Time zone", touchPrefsTimezoneLabel(touchPrefsGetTimezone()), openTimezoneCb);
     s_tz_btn_lbl = (lv_obj_t*)lv_obj_get_user_data(r);
-    s_time_offset_lbl = setStepperRow(c, "Custom UTC offset", "Used only when the time zone is Custom (UTC offset).",
+    s_time_offset_lbl = setStepperRow(c, "Custom UTC offset", "Changing it switches the time zone to Custom (UTC offset), which has no summer time.",
                                       "-1 h", "+1 h", timeOffsetMinusCb, timeOffsetPlusCb, nullptr, nullptr);
     timeOffsetLabelRefresh();
 #if defined(ESP32)
@@ -24490,13 +24618,28 @@ static WifiEnableGate wifiEnableGate() {
   const bool ordered_by_main_loop = false;
 #endif
   const uint32_t internal_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-  const size_t freeh = heap_caps_get_free_size(internal_caps);
-  const size_t maxblk = heap_caps_get_largest_free_block(internal_caps);
+  size_t freeh = heap_caps_get_free_size(internal_caps);
+  size_t maxblk = heap_caps_get_largest_free_block(internal_caps);
   // Once esp_wifi is initialized, a live off/on toggle does not need its large
   // one-time allocation: the reserve applies only to a cold start.
   if (WifiColdStartGate::decide(WiFi.getMode() != WIFI_MODE_NULL, ordered_by_main_loop,
                                 freeh, maxblk) == WifiColdStartGate::Decision::Ready)
     return WifiEnableGate::Ready;
+#if defined(MULTI_TRANSPORT_COMPANION) && defined(BLE_PIN_CODE)
+  // Bluetooth switched off still leaves NimBLE resident here, holding the very
+  // reserve this needs, so the switch said "turn Bluetooth off" with it already
+  // off until a reboot (#1021). Free the idle stack and look again.
+  if (g_lv.task) {
+    auto* mt = static_cast<MultiTransportCompanionInterface*>(g_lv.task->serialInterface());
+    if (mt && mt->releaseIdleBle()) {
+      freeh = heap_caps_get_free_size(internal_caps);
+      maxblk = heap_caps_get_largest_free_block(internal_caps);
+      if (WifiColdStartGate::decide(false, ordered_by_main_loop, freeh, maxblk) ==
+          WifiColdStartGate::Decision::Ready)
+        return WifiEnableGate::Ready;
+    }
+  }
+#endif
   Serial.printf("[wifi] cold start refused: free=%u maxblk=%u (needs %u / %u)\n",
                 (unsigned)freeh, (unsigned)maxblk,
                 (unsigned)WifiColdStartGate::kMinFree, (unsigned)WifiColdStartGate::kMinBlock);
@@ -28445,10 +28588,15 @@ static bool     s_batt_full_loaded = false;
 static const uint16_t kBattFullMaxMv = 4400;
 static uint16_t batteryFullMv() {
   if (!s_batt_full_loaded) { s_batt_full_mv = touchPrefsGetBattFullMv(); s_batt_full_loaded = true; }
+#ifdef MPX2_BATT_FULL_MV
+  const uint16_t def_full = MPX2_BATT_FULL_MV;   // a 4.4 V (LiHV) cell
+#else
+  const uint16_t def_full = 4200;
+#endif
   // A calibration taken on USB before the guard in calibrateBatteryCb stored the charger's
   // rail as 100%, so a full pack resting at 4.18 V read about 60%. Fall back to the default.
-  if (s_batt_full_mv > kBattFullMaxMv) return 4200;
-  return s_batt_full_mv ? s_batt_full_mv : 4200;
+  if (s_batt_full_mv > kBattFullMaxMv) return def_full;
+  return s_batt_full_mv ? s_batt_full_mv : def_full;
 }
 // The voltage that reads 0%: 3.3 V, or up to 3.6 V for a pack that shuts down before
 // 3.3 V (a T-Deck Pro reported 30% at its 3.6 V cut-off). Cached like the full point.
@@ -28558,6 +28706,9 @@ static bool batteryIsCharging(uint16_t mv) {
     const int ext = board.externalPowerPresent();
     if (ext >= 0) return ext != 0;
   }
+#elif defined(HAS_MESHPAGER_X2)
+  (void)mv;
+  return board.charging();   // the charger's own STAT line, no voltage guess
 #endif
   const uint16_t full = batteryFullMv();
   return mv != 0 && mv >= (uint16_t)(full + 50);
@@ -28574,6 +28725,9 @@ static bool batteryOnExternalPower(uint16_t mv) {
     const int ext = board.externalPowerPresent();
     if (ext >= 0) return ext != 0;
   }
+#elif defined(HAS_MESHPAGER_X2)
+  const int usb = board.usbIn();   // the expander's USB_IN: also true once the charger stops at full
+  if (usb >= 0) return usb != 0;
 #endif
   return batteryIsCharging(mv);
 }
@@ -28656,6 +28810,29 @@ static int batteryPercentFromMv(uint16_t mv) {
   {
     const int soc = board.getBattStateOfCharge();
     if (soc >= 0) return soc;
+  }
+#endif
+#if defined(HAS_MESHPAGER_X2)
+  // MPX2_BATT_CURVE, linearly interpolated. For now a GENERIC 1-cell Li-ion
+  // curve, not a measurement of the fitted pack. A calibrated full (Settings)
+  // still caps 100 %.
+  if (mv == 0) return -1;
+  {
+    struct Pt { uint16_t mv; uint8_t pct; };
+    static const Pt kCurve[] = MPX2_BATT_CURVE;
+    constexpr int kN = sizeof(kCurve) / sizeof(kCurve[0]);
+    (void)batteryFullMv();   // loads the calibration (s_batt_full_mv, 0 = none)
+    if (s_batt_full_mv && mv >= s_batt_full_mv) return 100;
+    if (mv >= kCurve[0].mv) return 100;
+    if (mv <= kCurve[kN - 1].mv) return 0;
+    for (int i = 1; i < kN; ++i) {
+      if (mv >= kCurve[i].mv) {
+        const Pt& hi = kCurve[i - 1];
+        const Pt& lo = kCurve[i];
+        return lo.pct + (int)((uint32_t)(mv - lo.mv) * (hi.pct - lo.pct) / (hi.mv - lo.mv));
+      }
+    }
+    return 0;
   }
 #endif
   // Li-ion curve: EMPTY = 3.30 V or the picked "Empty at", FULL = the calibrated
@@ -40327,8 +40504,9 @@ static lv_obj_t*  s_map_follow_btn = nullptr;
 static bool       s_map_pick_active = false;
 static lv_obj_t*  s_map_pick_cross  = nullptr;   // on s_map_canvas, outside the pan layer
 static lv_obj_t*  s_map_pick_bar    = nullptr;   // on s_map_page, so it takes taps + key focus
-#if defined(HAS_M9_KEYBOARD)
-// Map pan mode (M9): the Map key on the Map tab toggles it — arrows then pan
+#if defined(HAS_M9_KEYBOARD) || defined(MPX2_KEYS)
+// Map pan mode (M9, MeshPager X2): the Map key on the Map tab toggles it (the M9),
+// or the pan button on the map (both) — arrows then pan
 // via mapNudge, Map/Back exits. Lives here with the map state because
 // mapAutoFollowTick must pause while it's active: auto-follow compares the GPS
 // fix against the MAP CENTER, so the pan itself creates the delta and follow
@@ -40488,8 +40666,9 @@ struct LuaCatApp  { char id[20]; char name[28]; char ver[12]; char desc[72]; cha
 struct LuaInstApp { char id[20]; char name[28]; char ver[12]; char icon[12]; };
 // The catalog reached 16 apps in beta_95, and the parse loop stops at the cap,
 // so a 17th row (or install) was silently never listed. It passed 40 with the
-// diagnostic apps (#936), so there is room for twice that now. PSRAM only.
-static const int kLuaCatMax = 96, kLuaInstMax = 64;
+// diagnostic apps (#936) and 88 with the 2026-12-28 games batch: room for 160 now, so
+// a few more batches stay listed on this build. PSRAM only.
+static const int kLuaCatMax = 160, kLuaInstMax = 64;
 static const int kLangCatMax = LANG_COUNT + 2, kLangInstMax = LANG_COUNT;
 static LuaCatApp* s_lua_cat = nullptr;      // PSRAM, allocated on first store use
 static int        s_lua_cat_n = 0;          // -1 = last fetch failed
@@ -40498,7 +40677,7 @@ static int        s_lua_inst_n = 0;
 static int*       s_lua_view = nullptr;     // the Store list's filtered, sorted view (PSRAM)
 static storefilter::SortKey* s_lua_keys = nullptr;   // its sort keys, one per catalog row (PSRAM)
 static char*      s_luacat_buf = nullptr;   // catalog JSON (PSRAM, worker-filled)
-static const size_t kLuaCatBufMax = 49152;   // ~300 B per catalog row, kLuaCatMax rows with room; PSRAM
+static const size_t kLuaCatBufMax = 81920;   // ~345 B per catalog row today (30 KB for 88), kLuaCatMax rows with room; PSRAM
 static volatile bool s_luacat_request = false, s_luacat_done = false;
 static volatile bool s_luainst_request = false, s_luainst_done = false;
 static bool  s_luainst_ok = false;
@@ -41384,6 +41563,10 @@ static int wifiScanWatchdogSafe(uint32_t cap_ms, uint16_t per_chan_ms = 300) {
 #define WADA_BOARD_ID "crowpanel-35"
 #elif defined(HAS_CROWPANEL_50)
 #define WADA_BOARD_ID "crowpanel-50"
+#elif defined(HAS_MESHPAGER_X2)
+  // Bring-up board, deliberately in no release: a dev build (no FIRMWARE_RELEASE_TAG)
+  // never runs the version check, the ping or the OTA download that use this id.
+#define WADA_BOARD_ID "meshpager_x2"
 #elif defined(HELTEC_LORA_V4_TFT)
 #define WADA_BOARD_ID "heltec-v4-tft"
 #elif defined(WADA_WEB)
@@ -46685,7 +46868,7 @@ static void mapCanvasEventCb(lv_event_t* e) {
   refreshMapInfoLabel();
 }
 
-#if defined(HAS_TANMATSU) || defined(TLORA_PAGER) || defined(HAS_M9_KEYBOARD)
+#if defined(HAS_TANMATSU) || defined(TLORA_PAGER) || defined(HAS_M9_KEYBOARD) || defined(MPX2_KEYS)
 // Keyboard pan (Ctrl+Arrow on Tanmatsu / WAXD on the pager / the M9's Map-key
 // pan mode, all on the Map tab). Mirrors the drag-release math in
 // mapCanvasEventCb: synthesize a pixel delta of ~1/4 the visible span in the
@@ -46883,6 +47066,34 @@ static void mapZoomStep(bool zoom_in) {
 #endif
   if (s_map_zoom_buttons) mapZoomValFlash();   // slider mode already shows it permanently
 }
+#if defined(HAS_M9_KEYBOARD) || defined(MPX2_KEYS)
+static lv_obj_t* s_map_btn_pan = nullptr;
+// Pan mode on or off, with the button lit to match and a hint on the way in.
+static void mapPanModeSet(bool on) {
+  const bool was = s_m9_map_pan;
+  s_m9_map_pan = on;
+  if (on) s_m9_pan_gap_hinted = false;   // fresh session: the Wi-Fi-off gap hint may fire once
+#if CAP_KEYPAD_NAV
+  if (on) navTipHide();   // the map is what is being looked at now
+#endif
+  if (s_map_btn_pan && lv_obj_is_valid(s_map_btn_pan)) {
+    if (on) lv_obj_add_state(s_map_btn_pan, LV_STATE_CHECKED);
+    else    lv_obj_clear_state(s_map_btn_pan, LV_STATE_CHECKED);
+  }
+  if (on != was && g_lv.task) {
+#if defined(MPX2_KEYS)
+    g_lv.task->showAlert(on ? TR("Map pan: arrows move the map, OK zooms in, hold OK zooms out, Back stops")
+                            : TR("Map pan off"), on ? 2500 : 1200);
+#else
+    g_lv.task->showAlert(on ? TR("Map pan: arrows pan, I and O zoom, Back exits") : TR("Map pan off"), 1600);
+#endif
+  }
+}
+static void mapPanModeCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  mapPanModeSet(!s_m9_map_pan);
+}
+#endif
 static void mapZoomInCb(lv_event_t* e) {
   if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
   mapZoomStep(true);
@@ -47025,7 +47236,7 @@ static void mapRecenterCb(lv_event_t* e) {
 static void mapAutoFollowTick() {
   if (!s_map_follow || !g_lv.task) return;
   if (s_map_pick_active) return;   // the user is placing the centre by hand
-#if defined(HAS_M9_KEYBOARD)
+#if defined(HAS_M9_KEYBOARD) || defined(MPX2_KEYS)
   if (s_m9_map_pan) return;   // Map-key pan mode owns the center; follow resumes when pan exits
 #endif
   const double lat = g_lv.task->getNodeLat();
@@ -47435,6 +47646,16 @@ static void makeMapTab(lv_obj_t* tab) {
   lv_obj_set_style_bg_color(s_map_follow_btn, lv_color_hex(COLOR_ACCENT), LV_PART_MAIN | LV_STATE_CHECKED);
   lv_obj_set_style_bg_opa(s_map_follow_btn, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_CHECKED);
   if (s_map_follow) lv_obj_add_state(s_map_follow_btn, LV_STATE_CHECKED);
+#if defined(HAS_M9_KEYBOARD) || defined(MPX2_KEYS)
+  // No touchscreen to drag the map with: the pan button, left of the gear, switches the
+  // keys over to moving the map (mapPanModeSet). Lit while the mode is on.
+  s_map_btn_pan = make_overlay_btn(LV_SYMBOL_LEFT LV_SYMBOL_RIGHT, 4, mapPanModeCb);
+  lv_obj_set_x(s_map_btn_pan, k_map_canvas_w - 32 - 4 - 36);
+  navSetTip(s_map_btn_pan, TR("Move the map"));   // one line: it sits beside the button, not over it
+  lv_obj_set_style_bg_color(s_map_btn_pan, lv_color_hex(COLOR_ACCENT), LV_PART_MAIN | LV_STATE_CHECKED);
+  lv_obj_set_style_bg_opa(s_map_btn_pan, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_CHECKED);
+  if (s_m9_map_pan) lv_obj_add_state(s_map_btn_pan, LV_STATE_CHECKED);
+#endif
 
   // Zoom slider — a full-width overlay along the bottom of the map, hidden until
   // the zoom button is tapped. Reuses the control-centre brightness-slider look.
@@ -48315,9 +48536,10 @@ static void makeChatDetail(LvChatPanel& p) {
 
   // Tap on composer → show keyboard
   lv_obj_add_event_cb(p.composer_ta, composerFocusCb, LV_EVENT_FOCUSED, &p);
-#if CAP_TOUCH && !CAP_KEYBOARD
+#if (CAP_TOUCH && !CAP_KEYBOARD) || defined(MPX2_KEYS)
   // A composer may remain group-focused after the keyboard is dismissed, so
-  // a later tap emits CLICKED without another FOCUSED event.
+  // a later tap emits CLICKED without another FOCUSED event. On the X2 (no touch)
+  // that tap is OK on the composer, and it is what brings the keys up.
   lv_obj_add_event_cb(p.composer_ta, composerFocusCb, LV_EVENT_CLICKED, &p);
 #endif
   lv_obj_add_event_cb(p.composer_ta, kbActivityPressCb, LV_EVENT_PRESSED, nullptr);
@@ -57476,6 +57698,7 @@ static uint32_t     s_lock_unread_sig = 0;        // what the cards show (redraw
 static bool         s_lock_unread_ok = false;     // s_lock_unread_sig is valid
 static lv_coord_t   s_lock_card_w    = 240;
 static unsigned long s_lock_unread_ms = 0;        // 1 Hz poll limiter
+static int          s_lock_cards_fit = 2;         // unread cards the layout has room for (1 on short panels)
 static lv_obj_t*    s_lock_batt      = nullptr;   // bottom right: [bolt] 86% [battery]
 static lv_obj_t*    s_lock_batt_chg  = nullptr;
 static lv_obj_t*    s_lock_batt_lbl  = nullptr;
@@ -57942,7 +58165,7 @@ static void lockscreenUpdateUnread() {
   if (g_lv.task->getUnreadTotal() > 0) {
     int idx[UITask::MAX_UI_THREADS];
     const int n = g_lv.task->getCombinedInboxCount(idx, UITask::MAX_UI_THREADS);
-    for (int i = 0; i < n && np < 2; ++i) {
+    for (int i = 0; i < n && np < s_lock_cards_fit && np < 2; ++i) {
       bool ch = false;
       uint16_t un = 0;
       uint32_t ts = 0;
@@ -58133,6 +58356,8 @@ static void lockHintText(char* out, size_t cap) {
 #endif
 #elif defined(HAS_PAGER_KEYBOARD)
   const char* h = TR("hold Backspace to unlock");
+#elif defined(MPX2_KEYS)
+  const char* h = TR("double-press power to unlock");   // one line on the 320 px panel
 #elif defined(HAS_THINKNODE_M9)
   const char* h = TR("double-press OK to unlock");
 #elif defined(HAS_WIO_TRACKER_L2)
@@ -58336,6 +58561,13 @@ static void lockscreenShow() {
     g_cap   -= cut / 3;
     g_cards -= cut - 2 * (cut / 3);
     spare   += cut;
+  }
+  // Still short (the X2's 240 px landscape panel): one unread card, not a second one
+  // running into the unlock hint along the bottom.
+  s_lock_cards_fit = 2;
+  if (spare < 0) {
+    s_lock_cards_fit = 1;
+    spare += card_h + card_gap;
   }
   lv_coord_t y = top + (spare > 0 ? (sh > sw ? spare / 4 : spare * 2 / 5) : 0);
 
@@ -60592,10 +60824,7 @@ static bool m9HandleNavKey(int key) {
       if (s_setup_root) return true;
       if (getActiveTab() == MAP_TAB_INDEX && !anyPopupOpen() && !s_apppage_close) {
         // Already on the map: toggle pan mode (arrows pan, Map/Back exits).
-        s_m9_map_pan = !s_m9_map_pan;
-        s_m9_pan_gap_hinted = false;   // fresh session: the Wi-Fi-off gap hint may fire once
-        if (g_lv.task) g_lv.task->showAlert(s_m9_map_pan ? TR("Map pan: arrows pan, I and O zoom, Back exits")
-                                                         : TR("Map pan off"), 1600);
+        mapPanModeSet(!s_m9_map_pan);   // lights the on-map pan button to match
       } else {
         s_m9_map_pan = false;   // fresh entry always starts in nav mode
         // Blocker check before destroying the page — see M9_KEY_LEFT_MESSAGE.
@@ -62811,6 +63040,482 @@ static void attakyNavPump() {
 }
 #endif
 
+#if defined(MPX2_KEYS)
+// ---- meshpager_x2 keys -> focus navigation -----------------------------------------
+// The six expander keys (four directions, Confirm and Return, expander 0..5,
+// MPX2_NAV_KEY_TABLE) are this board's ONLY input besides the power key: no
+// touch, no keyboard. So this is the Attaky's D-pad pump plus the paths the
+// M9's d-pad needs because nothing is "a tap away":
+// Back (Return), Home (Return held), the focused item's hold action (Confirm
+// held) and the setup wizard's own Back. Same focus group and helpers as both.
+
+// Back ladder: the innermost thing open closes first. Mirrors the M9's
+// M9_KEY_HW_BACK ladder (m9HandleNavKey) without its map-pan mode.
+static bool popupRegistryAnyOver();   // the popup registry at EOF
+static void mpx2NavBack() {
+  if (s_setup_root) {   // the wizard steps back, as its own on-screen Back does
+    if (s_setup_step > 0) setupShowStep(s_setup_step - 1);
+    return;
+  }
+  if (navOpenDropdown())                              navPushTap(LV_KEY_ESC);
+  else if (s_power_menu)                              closePowerMenu();
+  else if (s_cc_root)                                 closeControlCenter();
+  else if (s_apppage_close && !s_confirm_modal)       s_apppage_close();
+  else if (popupRegistryAnyOver() || s_ct_select_mode || s_map_pick_active) hwKeyDismissTopPopup();
+  else if (LvChatPanel* cp = navOpenChatPanel())      closeChatPanel(cp);
+  else if (anyPopupOpen())                            hwKeyDismissTopPopup();
+  else if (getActiveTab() != HOME_TAB_INDEX)          navGoToMainTab(HOME_TAB_INDEX);
+  else                                                navPushTap(LV_KEY_ESC);
+}
+
+// ---- Typing with the D-pad (the X2 has no touch and nothing to type on) -------
+// In a field the D-pad walks the on-screen keyboard. Confirm on a field starts it;
+// the arrows move a highlight from key to key (up and down keep the column, all
+// four wrap at the edges), Confirm types the highlighted key, holding Confirm
+// types a space, Return deletes a character and holding Return ends typing.
+// The press goes through the keyboard's own handlers: the highlight is the button
+// matrix's selected key and LV_EVENT_VALUE_CHANGED is what a tap sends, so the
+// layers, shift, OK and every field's own handling work as on a touch screen.
+static bool       s_kbpad_on = false;
+static lv_coord_t s_kbpad_x = -1, s_kbpad_y = -1;   // centre of the highlighted key
+static lv_coord_t s_kbpad_col = -1;                 // the column up and down aim for
+static lv_obj_t*  s_kbpad_wait_field = nullptr;     // OK asked for the keys; typing starts once they are up
+static uint32_t   s_kbpad_wait_until = 0;
+
+static bool kbPadVisible() {
+  return g_lv.keyboard && !lv_obj_has_flag(g_lv.keyboard, LV_OBJ_FLAG_HIDDEN) &&
+         lv_keyboard_get_textarea(g_lv.keyboard);
+}
+static bool kbPadKeyUsable(const lv_btnmatrix_t* bm, uint16_t i) {
+  return i < bm->btn_cnt && bm->button_areas &&
+         !(bm->ctrl_bits[i] & (LV_BTNMATRIX_CTRL_HIDDEN | LV_BTNMATRIX_CTRL_DISABLED));
+}
+static void kbPadKeyCentre(const lv_btnmatrix_t* bm, uint16_t i, lv_coord_t* x, lv_coord_t* y) {
+  const lv_area_t& a = bm->button_areas[i];
+  *x = (lv_coord_t)((a.x1 + a.x2) / 2);
+  *y = (lv_coord_t)((a.y1 + a.y2) / 2);
+}
+// The usable key nearest a point: the start, and after a layer change (shift, 1#)
+// gave the matrix different keys.
+static uint16_t kbPadNearest(const lv_btnmatrix_t* bm, lv_coord_t x, lv_coord_t y) {
+  uint16_t best = LV_BTNMATRIX_BTN_NONE;
+  int32_t bd = INT32_MAX;
+  for (uint16_t i = 0; i < bm->btn_cnt; ++i) {
+    if (!kbPadKeyUsable(bm, i)) continue;
+    lv_coord_t cx, cy;
+    kbPadKeyCentre(bm, i, &cx, &cy);
+    const int32_t d = (int32_t)(cx - x) * (cx - x) + (int32_t)(cy - y) * (cy - y) * 4;   // rows weigh more
+    if (d < bd) { bd = d; best = i; }
+  }
+  return best;
+}
+static uint16_t kbPadSel() {
+  const lv_btnmatrix_t* bm = (const lv_btnmatrix_t*)g_lv.keyboard;
+  if (kbPadKeyUsable(bm, bm->btn_id_sel)) return bm->btn_id_sel;
+  if (s_kbpad_x < 0) {   // first use: a letter in the middle of the top row
+    lv_area_t a;
+    lv_obj_get_content_coords(g_lv.keyboard, &a);
+    s_kbpad_x = (lv_coord_t)(lv_area_get_width(&a) / 2);
+    s_kbpad_y = 0;
+  }
+  return kbPadNearest(bm, s_kbpad_x, s_kbpad_y);
+}
+static void kbPadSelect(uint16_t sel, bool keep_col) {
+  if (sel == LV_BTNMATRIX_BTN_NONE) return;
+  // set_selected_btn redraws the old and the new key itself: no whole-keyboard redraw
+  // per move (that made every press of a fast D-pad wait for a full frame).
+  lv_btnmatrix_set_selected_btn(g_lv.keyboard, sel);
+  kbPadKeyCentre((const lv_btnmatrix_t*)g_lv.keyboard, sel, &s_kbpad_x, &s_kbpad_y);
+  if (!keep_col || s_kbpad_col < 0) s_kbpad_col = s_kbpad_x;
+}
+static void kbPadStart() {
+  if (!kbPadVisible()) return;
+  s_kbpad_on = true;
+  // The highlighted key: filled in the focus ring's amber, the "you are here" colour
+  // (set each time: the theme can have changed between day and night).
+  const lv_style_selector_t sel = LV_PART_ITEMS | LV_STATE_FOCUS_KEY;
+  lv_obj_set_style_bg_color(g_lv.keyboard, lv_color_hex(focusRingColor()), sel);
+  lv_obj_set_style_bg_opa(g_lv.keyboard, LV_OPA_COVER, sel);
+  lv_obj_set_style_text_color(g_lv.keyboard, lv_color_hex(0x000000), sel);
+  lv_obj_add_state(g_lv.keyboard, LV_STATE_FOCUSED | LV_STATE_FOCUS_KEY);
+  kbPadSelect(kbPadSel(), false);
+  lv_obj_invalidate(g_lv.keyboard);   // once, for the state change
+  // The first time on this device only: the hint sits at the top, over the strip that
+  // shows the field being typed in, so once per boot was once too often (Kaj on the unit).
+  static bool s_kbpad_hinted = false;
+  if (!s_kbpad_hinted) {
+    uint8_t seen = 0;
+    if (touchPrefsGetBlob("kbpadtip", &seen, 1) == 1 && seen) s_kbpad_hinted = true;
+  }
+  if (!s_kbpad_hinted && g_lv.task) {
+    s_kbpad_hinted = true;
+    const uint8_t one = 1;
+    touchPrefsSetBlob("kbpadtip", &one, 1);
+    g_lv.task->showAlert(TR("Arrows pick a key, OK types it, hold OK for a space. Back deletes, hold Back to finish."), 3500);
+  }
+}
+static void kbPadEnd() {
+  if (!s_kbpad_on) return;
+  s_kbpad_on = false;
+  if (g_lv.keyboard) {
+    lv_obj_clear_state(g_lv.keyboard, LV_STATE_FOCUSED | LV_STATE_FOCUS_KEY);
+    lv_obj_invalidate(g_lv.keyboard);
+  }
+}
+static void kbPadMove(int dx, int dy) {
+  const lv_btnmatrix_t* bm = (const lv_btnmatrix_t*)g_lv.keyboard;
+  const uint16_t cur = kbPadSel();
+  if (cur == LV_BTNMATRIX_BTN_NONE) return;
+  lv_coord_t cx, cy;
+  kbPadKeyCentre(bm, cur, &cx, &cy);
+  const lv_coord_t half_h = (lv_coord_t)((bm->button_areas[cur].y2 - bm->button_areas[cur].y1) / 2);
+  const lv_coord_t col = s_kbpad_col >= 0 ? s_kbpad_col : cx;
+  uint16_t best = LV_BTNMATRIX_BTN_NONE, wrap = LV_BTNMATRIX_BTN_NONE;
+  int32_t bd = INT32_MAX, wd = INT32_MIN;
+  for (uint16_t i = 0; i < bm->btn_cnt; ++i) {
+    if (i == cur || !kbPadKeyUsable(bm, i)) continue;
+    lv_coord_t x, y;
+    kbPadKeyCentre(bm, i, &x, &y);
+    if (dx) {   // along the row: the next key, else wrap to the far end of it
+      if (LV_ABS(y - cy) > half_h) continue;
+      const int32_t ahead = (int32_t)(x - cx) * dx;
+      if (ahead > 0 && ahead < bd) { bd = ahead; best = i; }
+      if (ahead < 0 && -ahead > wd) { wd = -ahead; wrap = i; }
+    } else {    // the nearest row that way, the key nearest the column; else wrap round
+      const int32_t ahead = (int32_t)(y - cy) * dy;
+      const int32_t off = LV_ABS(x - col);
+      if (ahead > half_h) {
+        const int32_t d = ahead * 4096 + off;
+        if (d < bd) { bd = d; best = i; }
+      } else if (ahead < -half_h) {
+        const int32_t d = (-ahead) * 4096 - off;
+        if (d > wd) { wd = d; wrap = i; }
+      }
+    }
+  }
+  kbPadSelect(best != LV_BTNMATRIX_BTN_NONE ? best : wrap, dy != 0);
+}
+static void kbPadPress() {
+  const uint16_t sel = kbPadSel();
+  if (sel == LV_BTNMATRIX_BTN_NONE) return;
+  // In a chat the keyboard's OK key sends, as Enter does on a keyboard: the send
+  // button is beside the field, past the messages, a long way round on the D-pad.
+  const char* key = lv_btnmatrix_get_btn_text(g_lv.keyboard, sel);
+  if (key && !strcmp(key, LV_SYMBOL_OK) && s_kb_panel && s_kb_panel->composer_ta &&
+      lv_obj_is_valid(s_kb_panel->composer_ta)) {
+    kbMirrorSyncToReal();
+    kbPadEnd();
+    s_nav_ta_editing = false;
+    composerSendFromPanel(s_kb_panel);   // hides the keys too
+    return;
+  }
+  lv_btnmatrix_set_selected_btn(g_lv.keyboard, sel);
+  uint32_t id = sel;
+  lv_event_send(g_lv.keyboard, LV_EVENT_VALUE_CHANGED, &id);
+  // The key may have changed the layer, or been OK and closed the keyboard.
+  if (s_kbpad_on && kbPadVisible()) kbPadSelect(kbPadSel(), true);
+  else { kbPadEnd(); s_nav_ta_editing = false; }
+}
+static void kbPadSpace() {
+  lv_obj_t* ta = lv_keyboard_get_textarea(g_lv.keyboard);
+  if (ta) lv_textarea_add_char(ta, ' ');
+}
+static void kbPadDelete() {
+  lv_obj_t* ta = lv_keyboard_get_textarea(g_lv.keyboard);
+  if (!ta) return;
+  uint32_t a, b;
+  if (taHasSelection(ta, &a, &b)) { taDeleteRange(ta, a, b); taClearSelection(ta); }
+  else lv_textarea_del_char(ta);
+}
+
+// ---- The bottom tab bar from the D-pad ---------------------------------------------
+// The other keypad boards switch tabs with keys of their own (the M9's function row,
+// the Tanmatsu's F-keys) and leave the bar out of the focus group on purpose; the X2 has
+// only the D-pad. Down at the end of a page (nothing below, nothing left to scroll)
+// steps into the bar: the current tab shows in amber, Left and Right switch tabs, and
+// Up, OK or Back go back into the page.
+static bool s_mpx2_tabbar = false;
+static lv_obj_t* mpx2TabBar() { return g_lv.tabview ? lv_tabview_get_tab_btns(g_lv.tabview) : nullptr; }
+static bool mpx2TabBarAllowed() {
+  // popupRegistryAnyOver, not anyPopupOpen: the app drawer is part of Home (PF_BASE),
+  // and the bar must be reachable from it too.
+  return mpx2TabBar() && !popupRegistryAnyOver() && !navOpenChatPanel() && !s_apppage_close &&
+         !s_setup_root && !s_power_menu && !s_cc_root && !s_kbpad_on && !kbPadVisible();
+}
+static void mpx2TabBarShow(bool on) {
+  lv_obj_t* bar = mpx2TabBar();
+  s_mpx2_tabbar = on && bar;
+  if (!bar) return;
+  if (s_mpx2_tabbar) {
+    const lv_style_selector_t sel = LV_PART_ITEMS | LV_STATE_FOCUS_KEY;
+    lv_obj_set_style_bg_color(bar, lv_color_hex(focusRingColor()), sel);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, sel);
+    lv_obj_set_style_text_color(bar, lv_color_hex(0x000000), sel);
+    lv_obj_set_style_outline_width(bar, 0, LV_PART_MAIN | LV_STATE_FOCUS_KEY);   // the key shows it, not a frame
+    lv_btnmatrix_set_selected_btn(bar, (uint16_t)getActiveTab());
+    lv_obj_add_state(bar, LV_STATE_FOCUS_KEY);
+    navHideFocus();   // one highlight on screen: the tab, not also the page item
+  } else {
+    lv_obj_clear_state(bar, LV_STATE_FOCUS_KEY);
+    s_nav_show = true;   // back in the page: its focused item lights up again
+    if (s_nav_group) navFocusCb(s_nav_group);
+  }
+  lv_obj_invalidate(bar);
+}
+static void mpx2TabBarKey(int ev) {
+  lv_obj_t* tvc = g_lv.tabview ? lv_tabview_get_content(g_lv.tabview) : nullptr;
+  const int n = tvc ? (int)lv_obj_get_child_cnt(tvc) : 0;
+  switch (ev) {
+    case MPX2_EV_LEFT:
+    case MPX2_EV_RIGHT:
+      if (n > 0) {
+        goToTab(((getActiveTab() + (ev == MPX2_EV_LEFT ? -1 : 1)) % n + n) % n);
+        if (lv_obj_t* bar = mpx2TabBar()) lv_btnmatrix_set_selected_btn(bar, (uint16_t)getActiveTab());
+      }
+      break;
+    case MPX2_EV_BACK_LONG:
+      mpx2TabBarShow(false);
+      if (getActiveTab() != HOME_TAB_INDEX) navGoToMainTab(HOME_TAB_INDEX);
+      break;
+    case MPX2_EV_LEFT_LONG:    // a held arrow on the bar switches tabs too
+    case MPX2_EV_RIGHT_LONG:
+      mpx2TabBarKey(ev == MPX2_EV_LEFT_LONG ? MPX2_EV_LEFT : MPX2_EV_RIGHT);
+      break;
+    case MPX2_EV_UP_LONG:      // the control panel, from the page it opens over
+      mpx2TabBarShow(false);
+      openControlCenter();
+      break;
+    case MPX2_EV_DOWN:         // already at the bottom
+    case MPX2_EV_DOWN_LONG:
+      break;
+    case MPX2_EV_CONFIRM:      // OK = a tap on the tab: on Home that flips Home and the app drawer
+      mpx2TabBarShow(false);
+      if (getActiveTab() == HOME_TAB_INDEX) setHomeDrawer(!s_home_drawer_mode);
+      break;
+    default:   // Up, OK, Back: into the page
+      mpx2TabBarShow(false);
+      break;
+  }
+}
+
+static void mpx2NavPump() {
+  // The field bound to the on-screen keyboard, and whether the keys are editing
+  // it: focus has to be really ON it (Confirm sets s_nav_ta_editing), so arrows
+  // moving through a page are not swallowed as caret moves.
+  lv_obj_t* const ta_focused = g_lv.keyboard ? lv_keyboard_get_textarea(g_lv.keyboard) : nullptr;
+  lv_obj_t* const ta = (ta_focused && s_nav_ta_editing) ? ta_focused : nullptr;
+  if (s_kbpad_on && (!ta || !kbPadVisible())) kbPadEnd();   // the keyboard went away
+  // On the tab bar the page's own ring stays off, also after a tab switch rebuilt it.
+  if (s_mpx2_tabbar) {
+    if (!mpx2TabBarAllowed()) mpx2TabBarShow(false);
+    else if (s_nav_styled || s_nav_show) navHideFocus();
+  }
+  // OK on a field: its tap brings the keys up, now or a moment later (a chat), and
+  // binds them to it or to the mirror strip in front of it. Once they are up, typing
+  // starts: one OK, never a second one or a hold.
+  if (s_kbpad_wait_field) {
+    if ((int32_t)(millis() - s_kbpad_wait_until) >= 0) {
+      s_kbpad_wait_field = nullptr;
+    } else if (kbPadVisible()) {
+      s_kbpad_wait_field = nullptr;
+      s_nav_ta_editing = true;
+    }
+  }
+  // The keys up and a field being edited means typing, however it got there.
+  if (!s_kbpad_on && s_nav_ta_editing && kbPadVisible()) kbPadStart();
+
+  // Navigating, a held arrow has an action of its own (below), so the arrows fire on
+  // release. Typing and apps that read the keys (games) want them on press, repeating.
+  // Map pan mode moves the map on press and keeps moving while an arrow is held.
+  mpx2KeysSetArrowHold(!s_kbpad_on && !s_m9_map_pan && !(luaAppIsOpen() && luaAppHasOnInput()));
+
+  for (int i = 0; i < 8; ++i) {
+    const int ev = mpx2KeyRead();
+    if (ev == MPX2_EV_NONE) break;
+
+    // The tab bar has the keys while it is selected.
+    if (s_mpx2_tabbar) {
+      if (!mpx2TabBarAllowed()) mpx2TabBarShow(false);
+      else {
+        mpx2TabBarKey(ev);
+        if (g_lv.task) g_lv.task->noteUserInput();
+        continue;
+      }
+    }
+
+    // Map pan mode: the keys move the map until Back.
+    if (s_m9_map_pan) {
+      if (getActiveTab() != MAP_TAB_INDEX || anyPopupOpen() || s_apppage_close) {
+        mapPanModeSet(false);
+      } else {
+        bool handled = true;
+        switch (ev) {
+          case MPX2_EV_UP:           mapNudge(0); break;
+          case MPX2_EV_DOWN:         mapNudge(1); break;
+          case MPX2_EV_LEFT:         mapNudge(2); break;
+          case MPX2_EV_RIGHT:        mapNudge(3); break;
+          case MPX2_EV_CONFIRM:      mapZoomStep(true);  break;
+          case MPX2_EV_CONFIRM_LONG: mapZoomStep(false); break;
+          case MPX2_EV_BACK:         mapPanModeSet(false); break;
+          default:                   mapPanModeSet(false); handled = false; break;   // hold Back: Home, below
+        }
+        if (handled) {
+          if (g_lv.task) g_lv.task->noteUserInput();
+          continue;
+        }
+      }
+    }
+
+    // Typing: the keys belong to the on-screen keyboard.
+    if (s_kbpad_on && kbPadVisible() && !s_confirm_modal) {
+      switch (ev) {
+        case MPX2_EV_UP:           kbPadMove(0, -1); break;
+        case MPX2_EV_DOWN:         kbPadMove(0,  1); break;
+        case MPX2_EV_LEFT:         kbPadMove(-1, 0); break;
+        case MPX2_EV_RIGHT:        kbPadMove( 1, 0); break;
+        case MPX2_EV_CONFIRM:      kbPadPress();     break;
+        case MPX2_EV_CONFIRM_LONG: kbPadSpace();     break;
+        case MPX2_EV_BACK:         kbPadDelete();    break;
+        case MPX2_EV_BACK_LONG:    // done: the keys go down, so the rest of the page can be reached
+          kbPadEnd(); s_nav_ta_editing = false; hideKb(); break;
+        default: break;
+      }
+      if (g_lv.task) g_lv.task->noteUserInput();
+      continue;
+    }
+
+    // A running Lua app with its own input takes the keys (arrows steer,
+    // Confirm taps), except Back, which must always leave the app, and while a
+    // confirm modal asks the USER something (the send-permission question).
+    if (luaAppIsOpen() && luaAppHasOnInput() && !s_confirm_modal && !s_fm_prompt &&
+        ev != MPX2_EV_BACK && ev != MPX2_EV_BACK_LONG) {
+      switch (ev) {
+        case MPX2_EV_UP:      luaAppSteer(0, -1); break;
+        case MPX2_EV_DOWN:    luaAppSteer(0,  1); break;
+        case MPX2_EV_LEFT:    luaAppSteer(-1, 0); break;
+        case MPX2_EV_RIGHT:   luaAppSteer(1,  0); break;
+        case MPX2_EV_CONFIRM: luaAppPress(); break;
+        default: break;
+      }
+      if (g_lv.task) g_lv.task->noteUserInput();
+      continue;
+    }
+
+    switch (ev) {
+      case MPX2_EV_UP:
+      case MPX2_EV_DOWN: {
+        const bool up = (ev == MPX2_EV_UP);
+        if (mentionNavActive()) { mentionNavMove(up ? -1 : +1); break; }
+        if (navOpenDropdown()) { navPushTap(up ? LV_KEY_UP : LV_KEY_DOWN); break; }
+        lv_obj_t* const was = s_nav_group ? lv_group_get_focused(s_nav_group) : nullptr;
+        const bool took = navMoveDir(up ? NAV_UP : NAV_DOWN);
+        if (!took && s_nav_group && lv_group_get_focused(s_nav_group) == was) {
+          if (!(luaAppIsOpen() && luaAppScroll(up))) {
+            // Down with nothing below and nothing left to scroll: the tab bar.
+            // On a main tab, Down at the end of the focused item's own scroll container
+            // goes to the tab bar. The generic fallback would scroll whatever is largest,
+            // which can be a list on another, off-screen tab.
+            bool own_room = false;
+            if (!up && mpx2TabBarAllowed()) {
+              for (lv_obj_t* p = was; p; p = lv_obj_get_parent(p))
+                if (lv_obj_has_flag(p, LV_OBJ_FLAG_SCROLLABLE) && lv_obj_get_scroll_bottom(p) > 0) { own_room = true; break; }
+            }
+            if (!up && mpx2TabBarAllowed() && !own_room) mpx2TabBarShow(true);
+            else navScrollFocused(up);
+          }
+        }
+        break;
+      }
+      case MPX2_EV_LEFT:
+      case MPX2_EV_RIGHT: {
+        const bool left = (ev == MPX2_EV_LEFT);
+        if (mentionNavActive() || navOpenDropdown()) break;   // vertical-only: swallow
+        if (ta) {
+          const uint32_t p = lv_textarea_get_cursor_pos(ta);
+          if (left) lv_textarea_cursor_left(ta); else lv_textarea_cursor_right(ta);
+          if (lv_textarea_get_cursor_pos(ta) == p) navMoveDir(left ? NAV_LEFT : NAV_RIGHT);
+        }
+        else if (navOnTabBar()) navSwitchTab(left ? -1 : +1);
+        else                    navMoveDir(left ? NAV_LEFT : NAV_RIGHT);
+        break;
+      }
+      case MPX2_EV_CONFIRM:
+        if (mentionNavActive()) { mentionNavConfirm(); break; }
+        if (navOnTabBar()) { navSwitchTab(+1); break; }
+        {
+          // A field whose keys are down (or were put away).
+          lv_obj_t* foc = s_nav_group ? lv_group_get_focused(s_nav_group) : nullptr;
+          if (foc && lv_obj_is_valid(foc) && lv_obj_check_type(foc, &lv_textarea_class) && !kbPadVisible()) {
+            // The field's tap (OK, as anywhere) brings its keys up, now or a moment later
+            // (a chat): typing starts as soon as they are there.
+            // The tap itself, not an Enter key: Enter is also typed into the field (a
+            // line break, shown as a space in a chat's composer).
+            navMarkEntered(foc);
+            lv_event_send(foc, LV_EVENT_CLICKED, nullptr);
+            s_kbpad_wait_field = foc;
+            s_kbpad_wait_until = millis() + 1500;
+            break;
+          }
+        }
+        // The field itself, or the real one behind the mirror strip the keys type into
+        // (a chat's composer): either way OK starts typing.
+        if (kbPadVisible() && !ta && s_nav_group &&
+            (lv_group_get_focused(s_nav_group) == lv_keyboard_get_textarea(g_lv.keyboard) ||
+             (s_kb_bind_ta && lv_group_get_focused(s_nav_group) == s_kb_bind_ta))) {
+          s_nav_ta_editing = true;
+          kbPadStart();   // the D-pad walks the on-screen keyboard now
+          break;
+        }
+        if (!navEnterBubble()) {   // a chat bubble's action menu, else activate the focus
+          navMarkEntered(s_nav_group ? lv_group_get_focused(s_nav_group) : nullptr);
+          navPushTap(LV_KEY_ENTER);
+        }
+        break;
+      case MPX2_EV_CONFIRM_LONG: {
+        // The focused item's hold action (a chat row's menu and the like).
+        if (s_setup_root || anyPopupOpen()) break;
+        lv_obj_t* foc = s_nav_group ? lv_group_get_focused(s_nav_group) : nullptr;
+        if (foc && lv_obj_is_valid(foc)) lv_event_send(foc, LV_EVENT_LONG_PRESSED, nullptr);
+        break;
+      }
+      case MPX2_EV_BACK:
+        if (ta) { s_nav_ta_editing = false; break; }   // first Back leaves the field
+        if (kbPadVisible()) { hideKb(); break; }        // then the keys go down
+        mpx2NavBack();
+        break;
+      case MPX2_EV_BACK_LONG:
+        if (s_setup_root) break;
+        s_nav_ta_editing = false;
+        if (s_power_menu) closePowerMenu();
+        if (s_cc_root) closeControlCenter();
+        if (LvChatPanel* cp = navOpenChatPanel()) closeChatPanel(cp);
+        while (anyPopupOpen() && hwKeyDismissTopPopup()) {}
+        if (getActiveTab() != HOME_TAB_INDEX) navGoToMainTab(HOME_TAB_INDEX);
+        break;
+      // Held arrows, as the touch boards' gestures: Down = the tab bar, Up = the control
+      // panel, Left / Right = toward that side: hold Right shows the tab to the right (a
+      // swipe left), hold Left the one to the left and backs out of a chat or a settings
+      // page (a swipe right).
+      case MPX2_EV_DOWN_LONG:
+        if (mpx2TabBarAllowed()) { mpx2TabBarShow(true); continue; }
+        break;
+      case MPX2_EV_UP_LONG:
+        if (s_setup_root) break;
+        if (s_cc_root) closeControlCenter(); else openControlCenter();
+        break;
+      case MPX2_EV_LEFT_LONG:
+      case MPX2_EV_RIGHT_LONG:
+        if (s_setup_root) break;
+        applySwipeGesture(ev == MPX2_EV_LEFT_LONG ? 1 : -1, 0);
+        break;
+      default: break;
+    }
+    s_nav_show = true;
+    if (g_lv.task) g_lv.task->noteUserInput();
+  }
+}
+#endif
+
 static void refreshLiveDiag(unsigned long now) {
   if (!k_show_live_diag_overlay || !s_live_diag_label) return;   // hidden in every shipped build: nothing to keep current
   if (now < s_live_diag_next_ms) return;
@@ -63413,12 +64118,14 @@ static void powerRebootCb(lv_event_t* e) {
 // finds the hardware switch — and that is what the T-Display P4 did: no wake
 // source armed at all, under a toast promising a trackball it does not have
 // (#310). Boards without the symbol get no Power-off row (see openPowerMenu).
-#if defined(PIN_USER_BTN) && !defined(HAS_WIO_TRACKER_L2) && !defined(HAS_TDISPLAY_P4) && !defined(HAS_SENSECAP_INDICATOR)
+// A board with CAP_POWER_LATCH needs no wakeable PIN_USER_BTN: its board.powerOff()
+// sleeps until the power key is pressed.
+#if (defined(PIN_USER_BTN) || CAP_POWER_LATCH) && !defined(HAS_WIO_TRACKER_L2) && !defined(HAS_TDISPLAY_P4) && !defined(HAS_SENSECAP_INDICATOR)
 static void powerOffNow();
 static void powerOffCb(lv_event_t* e) {
   if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
   closePowerMenu();
-#if defined(TLORA_PAGER)
+#if defined(TLORA_PAGER) || defined(MPX2_KEYS)
   // No touch: the wheel clicks its way here (hold S, click the power button, click),
   // so one stray click must not switch the Pager off. Ask first, Cancel focused.
   s_confirm_owner_next = true;
@@ -63455,6 +64162,8 @@ static void powerOffNow() {
                            : TR("Powering off\xE2\x80\xA6 press BOOT to wake"), 1500);
 #elif defined(HAS_TDECK_PRO) && !defined(HAS_TDECK_MAX)
     g_lv.task->showAlert(TR("Powering off\xE2\x80\xA6 press the top BOOT button to wake"), 1500);
+#elif CAP_POWER_LATCH
+    g_lv.task->showAlert(TR("Powering off\xE2\x80\xA6 press the power key to turn on"), 1500);
 #else
     g_lv.task->showAlert(TR("Powering off\xE2\x80\xA6 press BOOT to wake"), 1500);
 #endif
@@ -63541,6 +64250,17 @@ static void powerOffNow() {
   digitalWrite(P_LORA_NSS, HIGH);
   rtc_gpio_hold_en((gpio_num_t)P_LORA_NSS);
 #endif
+#if CAP_POWER_LATCH
+  // Park the radio and the GNSS and put the panel to sleep, then the board's own
+  // shutdown: logic lines low, rails off, backlight held dark, deep sleep until
+  // the power key. board.powerOff() does not return.
+  radio_driver.powerOff();
+#if defined(HAS_MESHPAGER_X2)
+  mpx2GpsPowerDown();
+  display.panelSleep(true);
+#endif
+  board.powerOff();
+#endif
 #if defined(PIN_USER_BTN)
   const gpio_num_t wake = (gpio_num_t)PIN_USER_BTN;   // GPIO0, trackball click, active-low
   // CRITICAL: the trackball button is held HIGH by a pull-up while idle and
@@ -63564,52 +64284,18 @@ static void powerOffNow() {
 }
 #endif  // directly wakeable PIN_USER_BTN (powerOffCb)
 
-#if defined(ESP32)
-#if !defined(HAS_TANMATSU) && !defined(HAS_TDISPLAY_P4) && !defined(HAS_CROWPANEL_P4_101)
-#include "soc/rtc_cntl_reg.h"   // RTC_CNTL_FORCE_DOWNLOAD_BOOT (header-guarded)
-#endif
-// Force the ROM serial bootloader (USB download / flash mode) on the next reset,
-// so the device can be reflashed over USB without holding BOOT + tapping RST. The
-// force-download bit lives in the RTC domain (it survives the soft reset);
-// esptool's post-flash reset — or a power cycle — clears it back to a normal boot.
-// (Tanmatsu/P4 has no RTC_CNTL_OPTION1_REG and the launcher manages flashing — plain restart.)
-static void rebootToDownloadMode() {
-#if !defined(HAS_TANMATSU) && !defined(HAS_TDISPLAY_P4) && !defined(HAS_CROWPANEL_P4_101)
-  REG_SET_BIT(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
-#endif
-  ESP.restart();
-}
-#endif
-
-static void powerDownloadCb(lv_event_t* e) {
+// Power menu > Lock (replaces Download mode, which forced the ROM bootloader on the next
+// reset: on native-USB boards it often left a port esptool could not open, and the web
+// flasher puts a board in download mode by itself). Locks as the other lock controls do.
+#if CAP_LOCK_SCREEN
+static void powerLockCb(lv_event_t* e) {
   if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
   closePowerMenu();
-#if defined(ESP32)
-  WdtHeavyGuard idle_wdt_guard;
-  LoopWdtGuard loop_wdt_guard;
-  if (g_lv.task) {
-    g_lv.task->persistHistoryNow();   // flush chat before we go down
-    discoveredFlushNow();             // and the Discovered ring
-    the_mesh.persistSyncHistoryNow(); // and the app-sync replay ring
-    touchPrefsSetClockFloor(rtc_clock.getFloor());   // preserve protocol monotonicity after flashing
-    touchPrefsFlush();                 // and all queued A/B preference snapshots
-    // Say how to LEAVE, not just what is happening. This screen is the last
-    // thing shown before the device stops its own UI and waits to be flashed,
-    // and a blank screen with no way back reads as a hang: it was reported as
-    // "device frozen" (#104) by someone who simply had no way to know that
-    // reset returns them to normal.
-    g_lv.task->showAlert(TR("Download mode\xE2\x80\xA6 reflash over USB,\nor press RESET to cancel"), 2600);
-  }
-  lv_refr_now(NULL);
-#if defined(HAS_TDECK_PRO)
-  display.serviceRefresh(true);   // show the terminal notice before the reset
-#endif
-  delay(1800);   // long enough to read the way out before the UI stops
-  rebootToDownloadMode();   // never returns
-#endif
+  if (g_lv.task) g_lv.task->lockScreen();
 }
+#endif
 
-// Open the power menu: a small centred card with Power off / Reboot / Download / Cancel.
+// Open the power menu: a small centred card with Power off / Reboot / Lock / Cancel.
 static void openPowerMenu() {
   closeControlCenter();
   closePowerMenu();
@@ -63650,13 +64336,8 @@ static void openPowerMenu() {
   const int control_w = card_w - 2 * pad - (fixed ? 2 : 0);
   lv_obj_t* card = lv_obj_create(s_power_menu);
   lv_obj_remove_style_all(card);
-#if CAP_USB_FLASH
-  lv_obj_set_size(card, card_w, card_h);
-#elif !defined(PIN_USER_BTN) || defined(HAS_WIO_TRACKER_L2) || defined(HAS_TDISPLAY_P4)
-  lv_obj_set_size(card, card_w, p_y0 + 2 * p_step + 8);   // Reboot, Cancel (no Download mode)
-#else
-  lv_obj_set_size(card, card_w, p_y0 + 3 * p_step + 8);   // Power off, Reboot, Cancel
-#endif
+  (void)card_h;   // sized from its rows, below
+  lv_obj_set_size(card, card_w, p_y0 + 2 * p_step + 8);
   lv_obj_align(card, LV_ALIGN_CENTER, 0, 0);
   styleSurface(card, COLOR_PANEL, 10);
   lv_obj_set_style_border_color(card, lv_color_hex(COLOR_BORDER), LV_PART_MAIN);
@@ -63709,7 +64390,7 @@ static void openPowerMenu() {
     lv_obj_center(l);
     return b;
   };
-#if !defined(PIN_USER_BTN) || defined(HAS_WIO_TRACKER_L2) || defined(HAS_TDISPLAY_P4) || defined(HAS_SENSECAP_INDICATOR)
+#if (!defined(PIN_USER_BTN) && !CAP_POWER_LATCH) || defined(HAS_WIO_TRACKER_L2) || defined(HAS_TDISPLAY_P4) || defined(HAS_SENSECAP_INDICATOR)
   // No "Power off" here: nothing on this board can wake it from deep sleep.
   // (The P4's BOOT button is GPIO35, not one of its LP GPIOs, so it cannot.)
   // The M9 has a power-cut slider and reset, neither a wakeable GPIO; the L2's
@@ -63724,12 +64405,21 @@ static void openPowerMenu() {
   const int p_y = p_y0 + p_step;
 #endif
   mk(TR(LV_SYMBOL_REFRESH "  Reboot"),         powerRebootCb,   0,        p_y);
-#if !defined(HAS_RAK_TAP_V2) && CAP_USB_FLASH
-  mk(TR(LV_SYMBOL_DOWNLOAD "  Download mode (wait for USB flash)"), powerDownloadCb, 0,        p_y + p_step, true);
-  mk(TR("Cancel"), powerCancelCb, 0, p_y + 2 * p_step);
+  int rows_y = p_y + p_step;
+#if CAP_LOCK_SCREEN
+#if defined(MPX2_KEYS)
+  mk(TR("Lock (or press the power key)"), powerLockCb, 0, rows_y);   // a press of the key locks too
 #else
-  mk(TR("Cancel"), powerCancelCb, 0, p_y + p_step);
+  mk(TR("Lock"), powerLockCb, 0, rows_y);
 #endif
+  rows_y += p_step;
+#endif
+  mk(TR("Cancel"), powerCancelCb, 0, rows_y);
+  rows_y += p_step;
+  if (!fixed) {
+    lv_obj_set_height(card, rows_y + 8);
+    lv_obj_align(card, LV_ALIGN_CENTER, 0, 0);
+  }
   if (fixed) {
     lv_obj_set_height(card, LV_MIN(sh - top - 8, fixed_y - 6 + 2 * (pad + 1)));
     fixedActionPaginate(card, first_action, lv_obj_get_child_cnt(card));
@@ -64039,6 +64729,9 @@ static void applyBrightness(uint8_t pct) {
 }
 #elif defined(PIN_TFT_LEDA_CTL) && (PIN_TFT_LEDA_CTL >= 0)
 #define HAS_BACKLIGHT_PWM 1
+#ifndef TFT_BL_PWM_HZ
+#define TFT_BL_PWM_HZ 20000   // a board may override it from its env
+#endif
 #define HAS_CC_BRIGHTNESS 1
 static uint8_t s_brightness_pct = 100;
 static bool    s_bl_pwm_ready   = false;
@@ -64049,7 +64742,7 @@ static void applyBrightness(uint8_t pct) {
   if (pct > 100) pct = 100;
   s_brightness_pct = pct;
   if (!s_bl_pwm_ready) {
-    ledcSetup(kBlPwmChannel, 20000, 8);              // 20 kHz, 8-bit
+    ledcSetup(kBlPwmChannel, TFT_BL_PWM_HZ, 8);      // 20 kHz unless the board says otherwise, 8-bit
     ledcAttachPin(PIN_TFT_LEDA_CTL, kBlPwmChannel);  // takes the pin over from the display's digitalWrite
     s_bl_pwm_ready = true;
   }
@@ -64259,7 +64952,7 @@ static void screenFlashEnd() {
 #endif
   s_sflash_saved_bright = -1;
   // Dark again only if nothing else woke it meanwhile (a touch, a key, the glance card).
-  if (s_sflash_lit_dark && g_lv.task && g_lv.task->isScreenOff()) {
+  if (s_sflash_lit_dark && g_lv.task && g_lv.task->isScreenOff() && !s_ssaver_on) {
     touchScreenBacklight(false);
     setCpuForScreen(false);
   }
@@ -64285,7 +64978,10 @@ static void screenFlashStart(uint8_t count) {
   lv_obj_set_style_bg_opa(o, LV_OPA_COVER, LV_PART_MAIN);
   s_sflash_obj = o;
   lv_refr_now(nullptr);   // painted before the backlight comes on
-  s_sflash_lit_dark = g_lv.task->isScreenOff();
+  // The screensaver counts as a dark screen but is lit: darkening the panel at the end
+  // of the flash would leave it running behind a sleeping panel, and its wake only
+  // clears _screen_off, so the screen stayed black (#1022).
+  s_sflash_lit_dark = g_lv.task->isScreenOff() && !s_ssaver_on;
   if (s_sflash_lit_dark) {
     setCpuForScreen(true);
     touchScreenBacklight(true);
@@ -76855,7 +77551,7 @@ static void themeMiniUpdate();    // the Apply bar under the title, shown once t
 static lv_obj_t* s_accent_picker  = nullptr;
 static lv_obj_t* s_accent_hex_ta  = nullptr;
 static lv_obj_t* s_accent_preview = nullptr;
-static uint32_t  s_accent_sel     = 0x15B6A6u;   // currently-selected colour (default: brand teal)
+static uint32_t  s_accent_sel     = TOUCH_DEFAULT_ACCENT;   // currently-selected colour (default: the board's)
 static bool      s_accent_syncing = false;
 
 static bool s_picker_for_bg = false;   // the colour picker is choosing the Theme's background
@@ -76930,7 +77626,7 @@ static void accentSaveCb(lv_event_t* e) {
   if (g_lv.task) g_lv.task->rebootDevice();   // saves chat history first
 }
 static void accentResetCb(lv_event_t* e) {
-  if (lv_event_get_code(e) == LV_EVENT_CLICKED) accentSetSelection(0x15B6A6u, true);
+  if (lv_event_get_code(e) == LV_EVENT_CLICKED) accentSetSelection(TOUCH_DEFAULT_ACCENT, true);
 }
 static void openAccentPicker() {
   // accentPickerClose() clears s_picker_for_bg, which the Theme page's background
@@ -78378,21 +79074,32 @@ static void chanScopeMuteCb(lv_event_t* e) {
   f = on ? (uint8_t)(f | TOUCH_CHMUTE_MSG) : (uint8_t)(f & ~TOUCH_CHMUTE_MSG);
   touchPrefsSetChannelMute(s_chanscope_name, f);
 }
+// "*" in the channel's scope field: send this channel unscoped even when a default
+// region is set (#1020). Blank still means "use the default".
+static bool chanScopeTextIsUnscoped(const char* t) {
+  if (!t) return false;
+  while (*t == ' ' || *t == '\t') ++t;
+  if (*t != '*') return false;
+  ++t;
+  while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') ++t;
+  return *t == '\0';
+}
 static void chanScopeSaveCb(lv_event_t* e) {
   if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
   if (s_chanscope_slot >= 0 && s_chanscope_ta) {
     const char* t = lv_textarea_get_text(s_chanscope_ta);
 #if defined(ESP32)
-    if (!RegionDiscoveryResults::validPublicScope(t ? t : "")) {
+    const bool unscoped = chanScopeTextIsUnscoped(t);
+    if (!unscoped && !RegionDiscoveryResults::validPublicScope(t ? t : "")) {
       if (g_lv.task) g_lv.task->showAlert(TR("Enter a region name"), 1400);
       return;
     }
-    touchPrefsSetChannelScope(s_chanscope_slot, t ? t : "");
+    touchPrefsSetChannelScope(s_chanscope_slot, unscoped ? "*" : (t ? t : ""));
     // #271: register it now rather than at next boot, so messages arriving in
     // this region are named from the next packet on. Idempotent; the old region
     // keeps its slot, since a slot outlives the config that introduced it (old
     // messages must keep resolving to the region they actually arrived under).
-    if (t && t[0]) the_mesh.regionRegistry().ensureRegion(t);
+    if (!unscoped && t && t[0]) the_mesh.regionRegistry().ensureRegion(t);
 #endif
   }
   chanScopeClose();
@@ -78401,10 +79108,15 @@ static void chanScopeSaveCb(lv_event_t* e) {
 static void chanScopeRegionPickCb(lv_event_t* e) {
   if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED || !s_chanscope_ta) return;
   lv_obj_t* dropdown = lv_event_get_target(e);
-  if (lv_dropdown_get_selected(dropdown) == 0) return;
-  char selected[TOUCH_REGION_SCOPE_MAXLEN] = {0};
-  lv_dropdown_get_selected_str(dropdown, selected, sizeof selected);
-  lv_textarea_set_text(s_chanscope_ta, selected);
+  const uint16_t sel = lv_dropdown_get_selected(dropdown);
+  if (sel == 0) return;
+  if (sel == 1) {   // "Unscoped"
+    lv_textarea_set_text(s_chanscope_ta, "*");
+  } else {
+    char selected[TOUCH_REGION_SCOPE_MAXLEN] = {0};
+    lv_dropdown_get_selected_str(dropdown, selected, sizeof selected);
+    lv_textarea_set_text(s_chanscope_ta, selected);
+  }
   lv_dropdown_set_selected(dropdown, 0);
 }
 // ---- Blocked-users (ignore-list) manager ----------------------------------
@@ -78994,7 +79706,7 @@ static void openChannelScopeModal(int slot, const char* name) {
   // printing over the input.
   lv_label_set_long_mode(hint, LV_LABEL_LONG_DOT);
   lv_obj_set_width(hint, sw - SC(16));
-  lv_label_set_text(hint, TR("Region scope (#tag), blank = default."));
+  lv_label_set_text(hint, TR("Region (#tag). Blank = default, * = unscoped."));
   lv_obj_set_style_text_color(hint, lv_color_hex(COLOR_SUB), LV_PART_MAIN);
   lv_obj_set_style_text_font(hint, &g_font_12, LV_PART_MAIN);
   lv_obj_set_pos(hint, SC(8), SC(54));
@@ -79023,7 +79735,7 @@ static void openChannelScopeModal(int slot, const char* name) {
   lv_obj_set_size(region_picker, picker_w, SC(34));
   lv_obj_set_pos(region_picker, sw - SC(8) - picker_w, SC(72));
   char options[512];
-  size_t used = (size_t)snprintf(options, sizeof options, "%s", TR("Known regions"));
+  size_t used = (size_t)snprintf(options, sizeof options, "%s\n%s", TR("Known regions"), TR("Unscoped"));
   RegionRegistry& registry = the_mesh.regionRegistry();
   for (uint8_t region_slot = 1; region_slot <= REGION_SLOT_MAX && used < sizeof options; ++region_slot) {
     if (!registry.isActive(region_slot)) continue;
@@ -79037,7 +79749,6 @@ static void openChannelScopeModal(int slot, const char* name) {
   styleDropdown(region_picker);
   lv_obj_set_user_data(region_picker, (void*)"Known regions");   // picker page title on the T-Deck Pro
   lv_obj_add_event_cb(region_picker, chanScopeRegionPickCb, LV_EVENT_VALUE_CHANGED, nullptr);
-  if (registry.count() == 0) lv_obj_add_state(region_picker, LV_STATE_DISABLED);
 #endif
 
   // ---- Mute notification sound for THIS channel (per-channel; public stays audible) ----
@@ -79972,8 +80683,8 @@ static void buildUiTree() {
   // Same NAV_SKIP treatment as the mirror strip: the on-screen keys are touch
   // targets, not focus stops — and letting the nav collector see them flips
   // the nav tree signature on every show/hide (rebuild churn while typing).
-#if defined(ATTAKY_MESH_SERIES)
-  lv_obj_add_flag(g_lv.keyboard, NAV_SKIP_FLAG);
+#if defined(ATTAKY_MESH_SERIES) || defined(MPX2_KEYS)
+  lv_obj_add_flag(g_lv.keyboard, NAV_SKIP_FLAG);   // the X2 walks it with kbPadMove instead
 #endif
 #if defined(HELTEC_V4_EXPANSION_IO_PIN) && !defined(HELTEC_LORA_V4_R8)
   // Magnify the selected key above the finger before release. The compact V4
@@ -80075,7 +80786,7 @@ static void buildUiTree() {
   // Both buttons use the rotation/refresh glyph; left vs. right position
   // tells the user which way the display will turn.
 #if !defined(HAS_WIO_TRACKER_L2) && !defined(HAS_CROWPANEL_35) && !defined(HAS_CROWPANEL_50) && !defined(HAS_CROWPANEL_P4_101) && \
-    !defined(HAS_SENSECAP_INDICATOR) && !defined(HAS_TDISPLAY_P4)
+    !defined(HAS_SENSECAP_INDICATOR) && !defined(HAS_TDISPLAY_P4) && !defined(MPX2_KEYS)
   s_kb_rot_left_btn  = makeRotBtn(LV_SYMBOL_REFRESH, kbRotLeftCb);
   s_kb_rot_right_btn = makeRotBtn(LV_SYMBOL_REFRESH, kbRotRightCb);
 #endif
@@ -81973,9 +82684,9 @@ static bool luaAudioSinkBegin(uint32_t source_rate, LuaAudioSinkSession* sink,
   s_max_codec.setVolumePercent((uint8_t)volume);
   s_max_codec.setMute(false);
   sink->output_rate = source_rate;
-#elif defined(HAS_WIO_TRACKER_L2)
+#elif defined(HAS_WIO_TRACKER_L2) || defined(HAS_MESHPAGER_X2)
   // Codec + amp come up on the UI task (wioL2AudioService); this waits for them.
-  if (!wioL2AudioStreamBegin(source_rate, (uint8_t)volume)) {
+  if (!varAudioStreamBegin(source_rate, (uint8_t)volume)) {
     if (error) *error = "audio unavailable";
     return false;
   }
@@ -82014,8 +82725,8 @@ static bool luaAudioSinkWrite(LuaAudioSinkSession* sink, const int16_t* samples,
   const size_t bytes = frames * sizeof(int16_t);
   return i2s_write(kI2sPort, samples, bytes, &written, pdMS_TO_TICKS(300)) == ESP_OK &&
          written == bytes;
-#elif defined(HAS_WIO_TRACKER_L2)
-  return wioL2AudioStreamWrite(samples, frames);
+#elif defined(HAS_WIO_TRACKER_L2) || defined(HAS_MESHPAGER_X2)
+  return varAudioStreamWrite(samples, frames);
 #elif defined(HAS_TDISPLAY_P4)
   return p4AudioStreamWrite(samples, frames);
 #elif defined(HAS_TANMATSU)
@@ -82041,8 +82752,8 @@ static void luaAudioSinkEnd(LuaAudioSinkSession* sink) {
 #elif defined(HAS_TDECK_MAX)
   maxAudioUninstall();
   board.setAmpEnabled(false);
-#elif defined(HAS_WIO_TRACKER_L2)
-  wioL2AudioStreamEnd();   // codec + amp switch off on the next UI loop
+#elif defined(HAS_WIO_TRACKER_L2) || defined(HAS_MESHPAGER_X2)
+  varAudioStreamEnd();   // codec + amp switch off on the next UI loop
 #elif defined(HAS_TDISPLAY_P4)
   p4AudioStreamEnd();
 #elif defined(HAS_TANMATSU)
@@ -83038,10 +83749,10 @@ bool luaHostAudioStop(uint32_t owner, bool release) {
 
   for (int i = 0; i < 160; ++i) {
     vTaskDelay(pdMS_TO_TICKS(5));
-#if defined(HAS_WIO_TRACKER_L2)
+#if defined(HAS_WIO_TRACKER_L2) || defined(HAS_MESHPAGER_X2)
     // The worker may be waiting for the speaker bring-up, which only this (UI) task
     // runs: keep serving it, or both wait out the full 800 ms.
-    wioL2AudioService();
+    varAudioService();
 #endif
     portENTER_CRITICAL(&s_lua_audio_mux);
     task = s_lua_audio_task;
@@ -86678,7 +87389,7 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
 #ifdef MAX_GROUP_CHANNELS
   for (int i = 0; i < MAX_GROUP_CHANNELS; ++i) {
     char rgn[TOUCH_REGION_SCOPE_MAXLEN] = {0};
-    if (touchPrefsGetChannelScope(i, rgn, sizeof rgn) > 0 && rgn[0])
+    if (touchPrefsGetChannelScope(i, rgn, sizeof rgn) > 0 && rgn[0] && strcmp(rgn, "*") != 0)
       the_mesh.regionRegistry().ensureRegion(rgn);
   }
 #endif
@@ -87276,7 +87987,7 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
 #endif
 #elif (defined(HAS_TDECK_GT911) && !defined(HAS_TDECK_PRO)) || defined(HAS_THINKNODE_M9) || \
       defined(ATTAKY_MESH_SERIES) || defined(HAS_RAK_TAP_V2) || defined(HAS_WIO_TRACKER_L2) || \
-      defined(HAS_CROWPANEL_35) || defined(TLORA_PAGER)
+      defined(HAS_CROWPANEL_35) || defined(TLORA_PAGER) || defined(HAS_MESHPAGER_X2)
 #if defined(HAS_CROWPANEL_35) || defined(TLORA_PAGER)
       const int draw_band_w = 480;
 #else
@@ -87574,6 +88285,12 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
     // (800x480 landscape, or portrait on a phone), already upright; no remote mode.
     g_lv.disp_drv.hor_res  = WADA_WEB_W;
     g_lv.disp_drv.ver_res  = WADA_WEB_H;
+#elif defined(HAS_MESHPAGER_X2)
+    // Fixed landscape: the panel is turned to 320x240 by its base rotation (MeshPagerX2Config.h)
+    // and the UI rotation stays at none, so the generic branch below would have handed LVGL a
+    // portrait 240x320 screen: only 240 columns were drawn, the rest wrapped into the top.
+    g_lv.disp_drv.hor_res  = s_remote_mode ? (s_remote_landscape ? 400 : 240) : 320;
+    g_lv.disp_drv.ver_res  = s_remote_mode ? (s_remote_landscape ? 240 : 400) : 240;
 #elif defined(HAS_TWATCH_S3)
     // Square 240x240 ST7789 watch panel — fixed portrait, no landscape toggle.
     g_lv.disp_drv.hor_res  = 240;
@@ -87803,10 +88520,11 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
     // Pro/Max have touch, but no trackball and no keyboard-navigation setting;
     // keep their physical keyboard usable as the setup and touch-failure fallback.
     s_kbd_nav = true;
-#elif defined(ATTAKY_MESH_SERIES)
+#elif defined(ATTAKY_MESH_SERIES) || defined(MPX2_KEYS)
     // Soldered-on D-pad, and no settings row toggles it (the "Keyboard navigation"
     // switch is CAP_TRACKBALL-only) — reading the pref here would let a value left
     // over from another board leave the buttons dead with no way to turn them back on.
+    // On meshpager_x2 the keys are the ONLY input, so this is not even a choice.
     s_kbd_nav = true;
 #elif BLE_KBD_OWNS_NAV
     s_kbd_nav = false;   // on while a Bluetooth keyboard is connected (bleKbdUiTick)
@@ -88752,6 +89470,8 @@ static void gpsSaverTick(uint32_t now) {
   if (!on) {
 #if defined(TLORA_PAGER)
     tloraPagerGpsPowerDown();   // switched off: the module's rail too, not just its standby
+#elif defined(HAS_MESHPAGER_X2)
+    mpx2GpsPowerDown();      // same: the AG3335's main rail goes down with GPS switched off
 #endif
     return;
   }
@@ -92245,8 +92965,8 @@ static void sdHealthTick() {
 
 void UITask::loop() {
   unsigned long now = millis();
-#if defined(HAS_WIO_TRACKER_L2)
-  wioL2AudioService();   // amp + codec off once a chime has finished (before any early return)
+#if defined(HAS_WIO_TRACKER_L2) || defined(HAS_MESHPAGER_X2)
+  varAudioService();   // amp + codec off once a chime has finished (before any early return)
 #endif
 #if CAP_CONSOLE
   if (s_console_mode) {
@@ -93835,6 +94555,96 @@ void UITask::loop() {
   } else {
     navMaybeRebuild();
     attakyNavPump();
+  }
+#endif
+#if defined(MPX2_KEYS)
+  // Power key (GPIO9, active high): a short press toggles the panel, a hold
+  // opens the power menu, both on release (MeshPagerX2Keys.cpp). Polled before the
+  // screen-off early-outs: it is this board's wake.
+  mpx2KeysPoll();
+  {
+    // Power key taps (Kaj's layout): two quick presses lock, and two again unlock (with a
+    // PIN, the second pair opens the PIN pad). One press turns the screen on or off, and
+    // with the power menu open it locks. A press on a dark screen lights it at once; on a
+    // lit one the single-press action waits out the double-press window.
+    constexpr uint32_t kDoubleMs = 450;
+    static bool     s_pwr_tap = false;   // one press seen, a second may follow
+    static uint32_t s_pwr_tap_ms = 0;
+    static bool     s_pwr_tap_woke = false;   // that press lit a dark screen
+    const int pev = mpx2PowerKeyRead();
+    if (pev == MPX2_PWR_SHORT) {
+      if (s_pwr_tap && now - s_pwr_tap_ms < kDoubleMs) {
+        s_pwr_tap = false;
+        if (s_setup_root || s_remote_mode) {
+          // nothing to lock during setup / remote mode
+        } else if (_manual_lock) {
+          unlockScreen();   // lights the screen; with a PIN it opens the PIN pad instead
+        } else {
+          if (s_power_menu) closePowerMenu();
+          if (_screen_off) wakeScreen();
+          lockScreen();
+        }
+      } else {
+        s_pwr_tap = true;
+        s_pwr_tap_ms = now;
+        // A plain wake also clears the lock (on several boards it is the unlock): while
+        // locked, light the lock screen instead, so the second press is what unlocks.
+        if (_screen_off) { if (_manual_lock) lockscreenReveal(); else wakeScreen(); s_pwr_tap_woke = true; }
+        else             s_pwr_tap_woke = false;
+      }
+    } else if (pev == MPX2_PWR_LONG) {
+      s_pwr_tap = false;
+      if (_manual_lock) {
+        if (_screen_off) lockscreenReveal();   // the power menu stays behind the lock
+      } else {
+        if (_screen_off) wakeScreen();
+        if (!s_setup_root && !s_remote_mode) openPowerMenu();
+      }
+    }
+    if (s_pwr_tap && now - s_pwr_tap_ms >= kDoubleMs) {   // it stayed a single press
+      s_pwr_tap = false;
+      if (s_pwr_tap_woke) {
+        // the press lit the screen; that was all it was for
+      } else if (s_power_menu && !s_setup_root && !s_remote_mode) {
+        closePowerMenu();
+        lockScreen();
+      } else if (!_screen_off) {
+        sleepScreen();
+      }
+    }
+  }
+  // Front keys + Return. With the screen dark a press only wakes (and is
+  // swallowed, so a wake never also activates whatever the ring was on); in
+  // remote mode the browser drives the UI. Otherwise sync the focus group to
+  // the current tree before the drain, as the Attaky and the M9 do.
+  if (_screen_off || s_remote_mode) {
+    const bool any = (mpx2KeyRead() != MPX2_EV_NONE);
+    mpx2KeysDiscard();
+    if (any && _screen_off) { if (_manual_lock) lockscreenReveal(); else wakeScreen(); }   // see the power key
+  } else if (_manual_lock) {
+    // Locked: the keys reach the PIN pad when it is up (arrows pick, OK enters, Back
+    // deletes, hold Back cancels), and otherwise only bring the lock screen forward.
+    for (int i = 0; i < 8; ++i) {
+      const int ev = mpx2KeyRead();
+      if (ev == MPX2_EV_NONE) break;
+      if (s_pin_root) {
+        switch (ev) {
+          case MPX2_EV_UP:        pinPadKey(LV_KEY_UP); break;
+          case MPX2_EV_DOWN:      pinPadKey(LV_KEY_DOWN); break;
+          case MPX2_EV_LEFT:      pinPadKey(LV_KEY_LEFT); break;
+          case MPX2_EV_RIGHT:     pinPadKey(LV_KEY_RIGHT); break;
+          case MPX2_EV_CONFIRM:   pinPadKey('\r'); break;
+          case MPX2_EV_BACK:      pinPadKey(8); break;
+          case MPX2_EV_BACK_LONG: pinPadKey(27); break;
+          default: break;
+        }
+      } else {
+        lockscreenReveal();
+      }
+    }
+  } else {
+    navMaybeRebuild();
+    mpx2NavPump();
   }
 #endif
 #if defined(HAS_ATTAKY_MESH_KEYBOARD)
