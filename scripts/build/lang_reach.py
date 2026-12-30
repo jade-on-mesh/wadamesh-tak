@@ -308,7 +308,7 @@ def src_files(root):
 # what the V4 lacks. "sdk_ext" apps need 8 MB of PSRAM; "audio" apps need a speaker.
 # Keeping every version of every app cost the V4 the flash the Music app's 16
 # texts x 14 languages took (2026-10-15). An unknown "requires" is kept, to be safe.
-V4_UNMET = {"sdk_ext", "audio"}
+V4_UNMET = {"sdk_ext", "audio", "https"}   # https: the V4 has no app TLS (Packet Trail, beta_117)
 # Apps the V4 runs in English: their texts in 14 languages cost more flash than it has.
 # The radio diagnostic set (#936) alone was ~32 KB of the table and overflowed the V4
 # by 31 KB in the tagged build (2026-12-03). The apps work there; every other board
@@ -323,7 +323,51 @@ V4_ENGLISH_ONLY = {
     "chanstats", "msgpaths", "homereps", "repcheck", "linktest", "echotest",
     "interfere", "flooders", "fixscatter", "dxlog", "netlog", "snrdist", "rfscatter",
     "snrhisto",
+    # Packet Trail (beta_117): the V4 cannot run it (https), and with its texts the Polish
+    # file was 1.2 KB over the 128 KB download buffer.
+    "trail",
+    # Airtime, a diagnostic app too: with beta_117's texts the Polish file was 286 B over.
+    "airtime",
 }
+
+# Firmware texts whose code is compiled out of the 2 MB V4 (the source scan cannot see
+# #if). oracle_missing() fails the V4 build if one of them is in its objects after all.
+V4_FIRMWARE_ABSENT = {
+    # Observer upload, CAP_MQTT_OBSERVER 0 on the V4 (beta_117)
+    "Observer",
+    "Upload packets as an observer",
+    "Region code",
+    "The server's code for your area, often an airport code such as BRU",
+    "Uploads every packet this radio hears, with its signal, the way MeshCore observers feed CoreScope. Channels the server knows can be read there. No position is sent. The server's operator gives you the broker and a login.",
+    # Every received path (#1042), CAP_RX_ALT_PATHS 0 on the V4
+    "Also heard via",
+    # Light sleep (#960): the V4 builds on the stock framework, no WADA_EXPERIMENTAL_PM_SLEEP
+    "Light sleep (experimental)",
+    "With the battery saver on, the chip sleeps between tasks while the screen is off, Wi-Fi and Bluetooth are off and it runs on battery. LoRa still wakes it.",
+}
+
+
+def _load_v4_absent():
+    # scripts/build/v4_absent_keys.txt, generated from the V4's objects (v4-absent-keys.py).
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'v4_absent_keys.txt')
+    out = set()
+    if not os.path.exists(path):
+        return out
+    for line in open(path, encoding='utf-8'):
+        line = line.rstrip('\n')
+        if not line or line.startswith('#'):
+            continue
+        o, i = [], 0
+        while i < len(line):
+            if line[i] == '\\' and i + 1 < len(line):
+                o.append('\n' if line[i + 1] == 'n' else line[i + 1]); i += 2
+            else:
+                o.append(line[i]); i += 1
+        out.add(''.join(o))
+    return out
+
+
+V4_FIRMWARE_ABSENT |= _load_v4_absent()
 
 
 def lua_sources_for_table(root, v4_table=True, skip_ids=frozenset()):
@@ -369,6 +413,8 @@ def reachable_keys(root, allkeys, v4_table=True, skip_ids=frozenset()):
     keep = {k for k in allkeys if k.encode('utf-8') in lits or k in lua}
     if len(keep) < 0.8 * len(allkeys):
         raise RuntimeError('only %d of %d keys reachable: the scan looks broken' % (len(keep), len(allkeys)))
+    if v4_table:
+        keep -= V4_FIRMWARE_ABSENT   # after the sanity check: it judges the scan, not this list
     return keep
 
 
@@ -385,4 +431,13 @@ def oracle_missing(build_dir, allkeys, keep):
                 if r:
                     runs.add(r)
                     runs.add(tr_strip(r))
-    return sorted(k for k in allkeys if k not in keep and k.encode('utf-8') in runs)
+    # A literal can survive only as the tail of a longer one (the linker merges string
+    # suffixes). For the keys v4_absent_keys.txt drops, a tail counts as present too, so a
+    # stale entry fails the build; the source scan's own judgement keeps the exact test.
+    tails = list(runs)
+    def present(k):
+        b = k.encode('utf-8')
+        if b in runs:
+            return True
+        return k in V4_FIRMWARE_ABSENT and any(r.endswith(b) for r in tails)
+    return sorted(k for k in allkeys if k not in keep and present(k))

@@ -600,6 +600,15 @@
 // depending on the unit, newer ThinkNode M9s 115200. The speed it locks on is kept
 // apart from the user's choice (touchPrefsSetGpsBaudFound), and a picked speed is
 // used as it is, never probed past.
+// Low battery switch-off from the voltage divider (beta_117, lowBatteryGuardTick in
+// UITask.cpp): the boards that have power-off but no fuel gauge or board-level guard of
+// their own. The Pager, M9 and X2 have their own.
+#if !defined(WADA_WEB) && ((defined(HAS_TDECK_GT911) && !defined(HAS_TDECK_PRO)) || defined(HELTEC_LORA_V4_TFT) || defined(HELTEC_LORA_V4))
+  #define CAP_LOWBATT_GUARD 1
+#else
+  #define CAP_LOWBATT_GUARD 0
+#endif
+
 #if (defined(HAS_TDECK_GT911) && !defined(HAS_TDECK_PRO)) || defined(HAS_THINKNODE_M9)
   #define CAP_GPS_BAUD_FIND 1
 #else
@@ -931,6 +940,30 @@
     #define CAP_LUA_SDK_EXT 0   // 2 MB V4 (and anything marked low-resource)
   #else
     #define CAP_LUA_SDK_EXT 1   // 8 MB boards incl. the V4-R8
+  #endif
+#endif
+
+// Every path a received message arrived by (#1042): the Message info popup lists them
+// and the Bluetooth app gets each new one. ~1.4 KB of RAM; not on the 2 MB V4.
+#ifndef CAP_RX_ALT_PATHS
+  #if defined(WADA_LOW_RESOURCE_BOARD) || (defined(HELTEC_LORA_V4_TFT) && !defined(HELTEC_LORA_V4_R8)) || \
+      defined(WADA_WEB) || /* the browser build's MyMesh stand-in has no receive log of its own */ \
+      defined(HAS_TANMATSU)   /* the AppFS 50-page ceiling: ~1 KB short (beta_117) */
+    #define CAP_RX_ALT_PATHS 0
+  #else
+    #define CAP_RX_ALT_PATHS 1
+  #endif
+#endif
+
+// Observer upload over the MQTT bridge (Settings > MQTT bridge > Observer, beta_117):
+// every received packet as meshcoretomqtt JSON for CoreScope / LetsMesh. An internet
+// tool, so the weak boards are left out (the 2 MB V4 has no flash for it).
+#ifndef CAP_MQTT_OBSERVER
+  #if defined(WADA_LOW_RESOURCE_BOARD) || (defined(HELTEC_LORA_V4_TFT) && !defined(HELTEC_LORA_V4_R8)) || \
+      defined(HAS_TANMATSU) || defined(HAS_TDISPLAY_P4) || defined(HAS_CROWPANEL_P4_101) || defined(WADA_WEB)
+    #define CAP_MQTT_OBSERVER 0   // also the boards whose MqttBridge is the no-op stub
+  #else
+    #define CAP_MQTT_OBSERVER 1
   #endif
 #endif
 

@@ -4,6 +4,19 @@
 #include "ChatContactTuple.h"
 #include <type_traits>
 #include <climits>         // INT_MAX (glibc does not pull it in transitively, macOS/ESP-IDF do)
+#if defined(WADA_EXPERIMENTAL_PM_SLEEP)
+#include <esp_bt.h>
+#if !defined(HAS_THINKNODE_M9)
+#if !ARDUINO_USB_CDC_ON_BOOT
+#error "Automatic light sleep requires an observable USB connection"
+#endif
+#if ARDUINO_USB_MODE
+#include <HWCDC.h>
+#else
+#include <tusb.h>
+#endif
+#endif
+#endif
 
 #if defined(WADA_WEB)
   #include "WebMesh.h"     // web/mesh: the MyMesh stand-in (the UI's compile-time mesh contract)
@@ -86,12 +99,18 @@ static void* wadaMp3Scratch() { return s_wada_mp3_scratch; }
   #endif
   #if !defined(HAS_TANMATSU)
   #include <esp_core_dump.h>   // detect/read/erase the panic coredump for the crash-report export
+  #include <esp_rom_crc.h>     // esp_rom_crc32_le: the gzip trailer of the crash report (#99)
+  #if defined(CONFIG_IDF_TARGET_ESP32P4)
+  #include <esp_pm.h>          // P4 frequency scaling while dark (setCpuForScreen)
+  #endif
   #include <freertos/FreeRTOS.h>
   #include <freertos/task.h>   // xTaskGetCurrentTaskHandleForCPU / pcTaskGetName — Task-WDT crash self-record
   #include <freertos/queue.h>
   #else
   // Tanmatsu's 16M.csv has no coredump partition yet — stub so the crash-export compiles + links.
   #include <esp_err.h>
+  #include <esp_rom_crc.h>
+  #include <esp_pm.h>
   static inline esp_err_t esp_core_dump_image_check() { return ESP_FAIL; }
   static inline esp_err_t esp_core_dump_image_get(size_t* a, size_t* s) { (void)a; (void)s; return ESP_FAIL; }
   static inline esp_err_t esp_core_dump_image_erase() { return ESP_FAIL; }
@@ -209,10 +228,12 @@ static bool s_city_on_home = false;
 #include "OtaResume.h"         // host-tested on-device update copy + Range resume (#689)
 #include "WifiSwitchRejoin.h"  // host-tested: the Wi-Fi switches' one rejoin after turning on
 #include "WifiColdStartGate.h" // host-tested: may a Wi-Fi switch start the radio from cold
+#include "BattCurve.h"          // host-tested: one Li-ion curve for the boards without a gauge
 #include "ScreenIdleClock.h"   // host-tested: the screen timeout waits for the boot splash (#762)
 #include "LockedPaperRefresh.h" // host-tested: how often a retained e-paper lock frame is repainted
 #include "PaperTapHold.h"      // host-tested: when an e-paper frame waits instead of going to the panel
 #include "NotifyAlert.h"       // host-tested: what a new message sounds and buzzes (#730)
+#include "NotifyPrefs.h"       // notification levels per channel / contact (beta_117, #295)
 #if defined(DOC_CAPTURE)
 extern int g_cst_debug;          // Constellation.cpp: profiling knob for capture builds
 #endif
@@ -257,8 +278,13 @@ static_assert(ChannelSenderSplit::kMaxWireName >= (size_t)UITask::MAX_SENDER_NAM
   #if defined(HAS_PAGER_KEYBOARD)
     #include "../helpers/input/PagerKeyboard.h"
   #endif
-  #if (defined(TLORA_PAGER) || defined(HAS_THINKNODE_M9)) && !defined(WADA_WEB)
+  // Deeper Wi-Fi modem sleep while dark (pagerWifiPsUpdate): every S3 board since beta_117
+  // (first the Pager and the M9). Not the P4s: their Wi-Fi is the C6 over esp-hosted.
+  #if defined(ESP32) && !defined(CONFIG_IDF_TARGET_ESP32P4) && !defined(WADA_WEB)
+    #define WADA_WIFI_PS_DARK 1
     #include <esp_wifi.h>              // esp_wifi_set_ps: deeper modem sleep while the screen is off
+  #else
+    #define WADA_WIFI_PS_DARK 0
   #endif
   #if defined(TLORA_PAGER)
     #include "PagerHaptics.h"          // DRV2605 vibration motor (variants/lilygo_tlora_pager)
@@ -5109,6 +5135,8 @@ struct SettingsModalState {
   lv_obj_t* mqtt_ch_sw;
   lv_obj_t* mqtt_dm_sw;
   lv_obj_t* mqtt_psk_ta;
+  lv_obj_t* mqtt_obs_sw;
+  lv_obj_t* mqtt_iata_ta;
   lv_obj_t* mqtt_consent_cb;
 };
 static SettingsModalState g_set_modal = {};
@@ -5576,6 +5604,8 @@ static void buildExpansionInfoText(char* out, size_t cap) {
 static lv_obj_t* s_cc_root      = nullptr;
 static lv_obj_t* s_cc_gps_label = nullptr;
 static lv_obj_t* s_cc_clock_label = nullptr;   // refreshed by the tick below (#666)
+static lv_obj_t* s_cc_batt_label = nullptr;    // the charge, refreshed with the status bar's reading
+static void ccBattText(char* out, size_t cap, uint16_t mv, int pct);
 static lv_obj_t* s_cc_date_label = nullptr;
 enum CcNavSlot : uint8_t {
   CC_NAV_WIFI, CC_NAV_BT, CC_NAV_GPS, CC_NAV_THEME, CC_NAV_KEYBOARD,
@@ -6292,8 +6322,7 @@ static void drawRemotePlaceholder(bool exit_armed = false) {
   // underneath a 98 px logo. The outlined control is actionable with the
   // encoder knob; SPACE twice remains the keyboard fallback.
   if (W >= H) {
-    display.writePixelsRGB565(18, (H - WADAMESH_MARK_H) / 2,
-                              WADAMESH_MARK_W, WADAMESH_MARK_H, WADAMESH_MARK_RGB565);
+    wadamesh_mark_draw(display, 18, (H - WADAMESH_MARK_H) / 2);
     const int panel_x = 190;
     const int panel_w = W - panel_x - 14;
     display.setColor((ColorVal)0xFFFF);
@@ -6326,8 +6355,7 @@ static void drawRemotePlaceholder(bool exit_armed = false) {
     display.setColor((ColorVal)0xFFE0);
     display.drawTextCentered(panel_x + panel_w / 2, 180, "or press SPACE twice within 3s");
   } else {
-    display.writePixelsRGB565((W - WADAMESH_MARK_W) / 2, 18,
-                              WADAMESH_MARK_W, WADAMESH_MARK_H, WADAMESH_MARK_RGB565);
+    wadamesh_mark_draw(display, (W - WADAMESH_MARK_W) / 2, 18);
     display.setColor((ColorVal)0xFFFF);
     display.setTextSize(2);
     display.drawTextCentered(W / 2, 130, "REMOTE UI");
@@ -6362,8 +6390,7 @@ static void drawRemotePlaceholder(bool exit_armed = false) {
   // the UI's 2x scale (size 1 = 28 px, size 2 = 56 px), so the spacing is laid out for that,
   // not for the ~8 px text the generic layout below assumes. writePixelsRGB565 upscales 2x on
   // these panels, so the mark is placed in half-resolution coordinates and lands centred at 2x.
-  display.writePixelsRGB565((W / 2 - WADAMESH_MARK_W) / 2, 80,
-                            WADAMESH_MARK_W, WADAMESH_MARK_H, WADAMESH_MARK_RGB565);
+  wadamesh_mark_draw(display, (W / 2 - WADAMESH_MARK_W) / 2, 80);
   display.setColor((ColorVal)0xFFFF);
   display.setTextSize(2);
   display.drawTextCentered(W / 2, 400, "REMOTE MODE");
@@ -6391,8 +6418,7 @@ static void drawRemotePlaceholder(bool exit_armed = false) {
   // wadamesh mesh mark up top (same white-on-black artwork as the boot splash). The
   // touch DisplayDriver runs at scale 1.0, so writePixelsRGB565 shares text coords.
   const int ly = (H >= 288) ? 46 : 14;   // portrait panels have room to breathe; landscape sits high
-  display.writePixelsRGB565((W - WADAMESH_MARK_W) / 2, ly,
-                            WADAMESH_MARK_W, WADAMESH_MARK_H, WADAMESH_MARK_RGB565);
+  wadamesh_mark_draw(display, (W - WADAMESH_MARK_W) / 2, ly);
   int y = ly + WADAMESH_MARK_H + 18;
   // Prominent title (the logo already carries the brand — no redundant "wadamesh" line).
   display.setColor((ColorVal)0xFFFF);
@@ -6657,6 +6683,24 @@ template <typename W>
 static inline typename std::enable_if<!RadioRearmable<W>::value>::type radioRearmAfterTx(W&) {}
 
 static void lvglFlushImpl(lv_disp_drv_t* disp_drv, const lv_area_t* area, lv_color_t* color_p);
+// True while the screen is dark and nothing needs its pixels (darkRenderUpdate, beta_117):
+// LVGL then lays out about once a second and the flush skips the panel write. The
+// wake invalidates the whole screen, so the panel never shows what it missed.
+static bool s_dark_render = false;
+// Back to normal drawing: full refresh period, the whole screen invalidated, a refresh
+// due now. Called by darkRenderUpdate and by touchScreenBacklight(true) itself, since
+// some wake paths (the Pager) repaint with lv_refr_now before lighting the panel, and
+// that repaint must reach the glass.
+static void darkRenderLeave() {
+  if (!s_dark_render) return;
+  s_dark_render = false;
+  lv_disp_t* d = lv_disp_get_default();
+  if (d && d->refr_timer) {
+    lv_timer_set_period(d->refr_timer, LV_DISP_DEF_REFR_PERIOD);
+    lv_timer_ready(d->refr_timer);
+  }
+  if (lv_scr_act()) lv_obj_invalidate(lv_scr_act());
+}
 static void lvglFlush(lv_disp_drv_t* disp_drv, const lv_area_t* area, lv_color_t* color_p) {
   radioRearmAfterTx(radio_driver);
 #if defined(DOC_CAPTURE)
@@ -6673,6 +6717,7 @@ static void lvglFlush(lv_disp_drv_t* disp_drv, const lv_area_t* area, lv_color_t
 static void lvglFlushImpl(lv_disp_drv_t* disp_drv, const lv_area_t* area, lv_color_t* color_p) {
   (void)disp_drv;
   if (!color_p) { lv_disp_flush_ready(disp_drv); return; }   // never deref a NULL draw buffer (OOM at boot)
+  if (s_dark_render && !g_shot_buf) { lv_disp_flush_ready(disp_drv); return; }   // dark: nobody sees it
   int32_t w = area->x2 - area->x1 + 1;
   int32_t h = area->y2 - area->y1 + 1;
 #if CAP_REMOTE_MODE
@@ -9453,6 +9498,9 @@ static void webPointerRead(lv_indev_drv_t* drv, lv_indev_data_t* data) {
 
 static void touchScreenBacklight(bool on);   // fwd decl: defined further down (backlight/panel control)
 
+// Touch wakes the screen (#87): defined with the Display page; true where there is no
+// such setting.
+static bool touchWakesScreenFwd();
 static void lvglTouchRead(lv_indev_drv_t* indev, lv_indev_data_t* data) {
   (void)indev;
   static lv_point_t p = {0, 0};
@@ -9604,7 +9652,8 @@ static void lvglTouchRead(lv_indev_drv_t* indev, lv_indev_data_t* data) {
       if (!g_lv.task->isManualLock()) g_lv.task->noteUserInput();
 #else
     #if !defined(HAS_TDECK_PRO)
-      if (!g_lv.task->isManualLock()) g_lv.task->noteUserInput();
+      // Unless the user has asked for touches to be ignored while dark (#87).
+      if (!g_lv.task->isManualLock() && (!g_lv.task->isScreenOff() || touchWakesScreenFwd())) g_lv.task->noteUserInput();
     #endif
 #endif
       s_wake_swallow = true;
@@ -10078,9 +10127,12 @@ static void chatSaveFailText(char* out, size_t cap) {
 }
 static void fmtClockHM(char* buf, size_t cap, const struct tm* t);   // fwd: 12/24h-aware HH:MM
 
+static int8_t s_mesh_clock_pref = -1;   // touchPrefsGetMeshClock(), read once (the clock is read every second)
 static bool wallClockIsCurrent() {
 #if defined(ESP32)
-  return rtc_clock.timeIsCurrent();
+  if (rtc_clock.timeIsCurrent()) return true;
+  if (s_mesh_clock_pref < 0) s_mesh_clock_pref = touchPrefsGetMeshClock() ? 1 : 0;
+  return s_mesh_clock_pref && rtc_clock.meshTime();
 #else
   return true;
 #endif
@@ -13504,29 +13556,45 @@ static bool channelLongSheetName(char* out, size_t outsz) {
   bool ch; uint16_t un; uint32_t ts;
   return g_lv.task->getThreadInfo(s_channel_long_idx, ch, un, ts, out, outsz);
 }
+// Notification levels (beta_117, #295): each tap moves a channel's level for ordinary
+// messages or for @-mentions to the next one, Default > Silent > Single > Persistent.
+static bool chanSecretByName(const char* name, uint8_t out[32]);   // defined by newMsgImpl
+static uint8_t chanOwnLevel(const char* name, bool mention);
+static const char* levelLabel(uint8_t l) { return TR(notifyPrefs::levelName(l)); }
+static const char* levelSymbol(uint8_t l) { return l == notifyPrefs::LVL_SILENT ? LV_SYMBOL_MUTE : LV_SYMBOL_AUDIO; }
 static void chmuteRefreshLabels() {
   char name[UITask::MAX_THREAD_NAME + 1] = "";
   if (!channelLongSheetName(name, sizeof name)) return;
-  const uint8_t f = touchPrefsGetChannelMute(name);
-  // Short forms — these sit in the sheet's half-width grid cells now ("Unmute
-  // messages" no longer fits); the pair shares one row, so "@" reads as mentions.
-  if (s_chmute_msg_btn) { lv_obj_t* l = lv_obj_get_child(s_chmute_msg_btn, 0); const bool m = (f & TOUCH_CHMUTE_MSG);
-    if (l) lv_label_set_text_fmt(l, "%s  %s", m ? LV_SYMBOL_MUTE : LV_SYMBOL_AUDIO, m ? TR("Unmute msgs") : TR("Mute msgs")); }
-  if (s_chmute_men_btn) { lv_obj_t* l = lv_obj_get_child(s_chmute_men_btn, 0); const bool m = (f & TOUCH_CHMUTE_MEN);
-    if (l) lv_label_set_text_fmt(l, "%s  %s", m ? LV_SYMBOL_MUTE : LV_SYMBOL_AUDIO, m ? TR("Unmute @") : TR("Mute @")); }
+  // Short forms: the pair shares one row in the Pager's half-width grid cells.
+  if (s_chmute_msg_btn) { lv_obj_t* l = lv_obj_get_child(s_chmute_msg_btn, 0); const uint8_t v = chanOwnLevel(name, false);
+    if (l) lv_label_set_text_fmt(l, "%s  %s: %s", levelSymbol(v), TR("Msgs"), levelLabel(v)); }
+  if (s_chmute_men_btn) { lv_obj_t* l = lv_obj_get_child(s_chmute_men_btn, 0); const uint8_t v = chanOwnLevel(name, true);
+    if (l) lv_label_set_text_fmt(l, "%s  @: %s", levelSymbol(v), levelLabel(v)); }
 }
 static void channelMuteToggle(uint8_t bit) {
   char name[UITask::MAX_THREAD_NAME + 1] = "";
   if (!channelLongSheetName(name, sizeof name)) return;
-  const uint8_t f = touchPrefsGetChannelMute(name) ^ bit;
-  touchPrefsSetChannelMute(name, f);
+  const bool men = bit == TOUCH_CHMUTE_MEN;
+  uint8_t sec[32];
+  if (!chanSecretByName(name, sec)) {
+    if (g_lv.task) g_lv.task->showAlert(TR("Two channels share this name: rename one first"), 1800);
+    return;
+  }
+  const uint8_t next = (uint8_t)((chanOwnLevel(name, men) + 1) % 4);
+  if (!notifyPrefs::setChannelLevel(sec, men, next)) {
+    if (g_lv.task) g_lv.task->showAlert(TR("Too many channels with their own alerts"), 1800);
+    return;
+  }
+  // The old mute bit for this name must not overrule the level just chosen.
+  const uint8_t f = touchPrefsGetChannelMute(name);
+  if (f & bit) touchPrefsSetChannelMute(name, (uint8_t)(f & ~bit));
   chmuteRefreshLabels();
   // The action list closes on a tap, so say what changed (the Pager's grid
   // relabels its button instead).
   if (!s_chmute_msg_btn && g_lv.task) {
-    const bool on = (f & bit) != 0;
-    g_lv.task->showAlert(bit == TOUCH_CHMUTE_MSG ? (on ? TR("Messages muted") : TR("Messages unmuted"))
-                                                 : (on ? TR("Mentions muted") : TR("Mentions unmuted")), 1200);
+    static char msg[64];
+    snprintf(msg, sizeof msg, "%s: %s", men ? TR("Mentions") : TR("Messages"), levelLabel(next));
+    g_lv.task->showAlert(msg, 1400);
   }
 }
 static void channelMuteMsgCb(lv_event_t* e) {
@@ -13752,19 +13820,19 @@ static void openThreadActionSheet(int thread_idx, const char* name, bool is_chan
     snprintf(s_title, sizeof s_title, "%s", nm[0] ? nm : (is_channel ? TR("Channel") : TR("Chat")));
     char emoji[20] = "";
     const bool has_icon = touchPrefsGetChannelEmoji(name ? name : "", emoji, sizeof emoji) && emoji[0];
-    ActItem items[12];
+    ActItem items[14];
     int n = 0;
     items[n++] = { LV_SYMBOL_OK, TR("Mark as read"), threadSheetMarkReadDo, false };
     if (can_dismiss) items[n++] = { LV_SYMBOL_EYE_CLOSE, TR("Dismiss"), threadSheetDismissReplyDo, false };
     if (is_channel) {
-      const uint8_t mute = touchPrefsGetChannelMute(name ? name : "");
+      // Alerts: the level now, a tap moves to the next (channelMuteToggle).
+      static char s_lv_msg[48], s_lv_men[48];
+      const uint8_t lm = chanOwnLevel(name ? name : "", false), ln = chanOwnLevel(name ? name : "", true);
+      snprintf(s_lv_msg, sizeof s_lv_msg, "%s: %s", TR("Messages"), levelLabel(lm));
+      snprintf(s_lv_men, sizeof s_lv_men, "%s: %s", TR("Mentions"), levelLabel(ln));
       items[n++] = { LV_SYMBOL_SETTINGS, TR("Region & scope"), channelLongSheetRegionDo, false };
-      items[n++] = { (mute & TOUCH_CHMUTE_MSG) ? LV_SYMBOL_AUDIO : LV_SYMBOL_MUTE,
-                     (mute & TOUCH_CHMUTE_MSG) ? TR("Unmute messages") : TR("Mute messages"),
-                     []{ channelMuteToggle(TOUCH_CHMUTE_MSG); }, false };
-      items[n++] = { (mute & TOUCH_CHMUTE_MEN) ? LV_SYMBOL_AUDIO : LV_SYMBOL_MUTE,
-                     (mute & TOUCH_CHMUTE_MEN) ? TR("Unmute mentions") : TR("Mute mentions"),
-                     []{ channelMuteToggle(TOUCH_CHMUTE_MEN); }, false };
+      items[n++] = { levelSymbol(lm), s_lv_msg, []{ channelMuteToggle(TOUCH_CHMUTE_MSG); }, false };
+      items[n++] = { levelSymbol(ln), s_lv_men, []{ channelMuteToggle(TOUCH_CHMUTE_MEN); }, false };
       items[n++] = { LV_SYMBOL_SHUFFLE, TR("Share secret"), channelLongSheetShareDo, false };
     } else {
       if (is_room_thread) {
@@ -13773,6 +13841,22 @@ static void openThreadActionSheet(int thread_idx, const char* name, bool is_chan
       }
       items[n++] = { LV_SYMBOL_LOOP, TR("Reset path"), threadSheetResetPathDo, false };
       items[n++] = { LV_SYMBOL_EDIT, TR("Set path"), threadSheetSetPathDo, false };
+      // Alerts for this contact or room (beta_117): a tap moves to the next level.
+      uint8_t pub[32];
+      if (g_lv.task && g_lv.task->getThreadContactPub(s_channel_long_idx, pub)) {
+        static char s_lv_dm[48];
+        const uint8_t l = notifyPrefs::contactLevel(pub);
+        snprintf(s_lv_dm, sizeof s_lv_dm, "%s: %s", TR("Alerts"), levelLabel(l));
+        items[n++] = { levelSymbol(l), s_lv_dm, []{
+          uint8_t k[32];
+          if (!g_lv.task || !g_lv.task->getThreadContactPub(s_channel_long_idx, k)) return;
+          const uint8_t next = (uint8_t)((notifyPrefs::contactLevel(k) + 1) % 4);
+          static char msg[64];
+          if (!notifyPrefs::setContactLevel(k, next)) snprintf(msg, sizeof msg, "%s", TR("Too many contacts with their own alerts"));
+          else snprintf(msg, sizeof msg, "%s: %s", TR("Alerts"), levelLabel(next));
+          g_lv.task->showAlert(msg, 1400);
+        }, false };
+      }
     }
     items[n++] = { LV_SYMBOL_CLOSE, TR("Blocked users"), channelLongSheetBlockedDo, false };
     items[n++] = { LV_SYMBOL_IMAGE, TR("Chat icon"), threadSheetIconDo, false };
@@ -15854,12 +15938,6 @@ static void toggleVibrateCb(lv_event_t* e) {
   if (on) vibPlayKind(0);
 }
 #endif
-static void toggleMessageSoundCb(lv_event_t* e) {
-  if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
-  const bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
-  touchPrefsSetSoundMessages(on);
-  if (on && soundPreviewAllowed()) uiSoundPreview();
-}
 #if defined(HAS_UI_VIBRATE)
 // The Pattern choice (its title/help box and its tiles) only shows while Vibrate is on.
 static lv_obj_t* s_vib_pat_head = nullptr;
@@ -15880,26 +15958,6 @@ static void toggleVibrateCb(lv_event_t* e) {
   if (on) uiVibrateSlot(TOUCH_SND_MSG);
 }
 #endif
-// Direct/DM-sound switch (own on/off + own slot sound).
-static void toggleDirectSoundCb(lv_event_t* e) {
-  if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
-  const bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
-  touchPrefsSetSoundDirect(on);
-  if (on && soundPreviewAllowed()) uiPlaySlot(TOUCH_SND_DM);
-}
-// @-mention-sound switch (distinct chime; lets you keep mentions on with messages off).
-static void toggleMentionSoundCb(lv_event_t* e) {
-  if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
-  const bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
-  touchPrefsSetSoundMentions(on);
-  if (on && soundPreviewAllowed()) {
-#if defined(HAS_TANMATSU)
-    tanBeep();          // the Tanmatsu has no distinct mention chime — same tick
-#else
-    uiPlayMention();
-#endif
-  }
-}
 #if defined(HAS_TDECK_GT911) || defined(HAS_TANMATSU) || defined(TLORA_PAGER) || defined(HAS_TDISPLAY_P4) || defined(HAS_TDECK_MAX) || \
     defined(HAS_WIO_TRACKER_L2) || defined(HAS_MESHPAGER_X2) || defined(THINKNODE_M9_BUZZER_PIN)
 // Volume +/- step buttons (user_data = step, e.g. +10 / -10). Clamps 0..100,
@@ -19362,6 +19420,20 @@ static void radioRxQueueToggleCb(lv_event_t* e) {
   touchPrefsSetRxQueue(on);
   radio_driver.rxQueueEnable(on);
 }
+#if defined(WADA_RX_POWER_SAVING)
+static void radioRxDutyCycleToggleCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
+  lv_obj_t* sw = lv_event_get_target(e);
+  const bool on = lv_obj_has_state(sw, LV_STATE_CHECKED);
+  if (!touchPrefsSetRxDutyCycle(on)) {
+    if (on) lv_obj_clear_state(sw, LV_STATE_CHECKED);
+    else lv_obj_add_state(sw, LV_STATE_CHECKED);
+    if (g_lv.task) g_lv.task->showAlert(TR("Save failed"), 1500);
+    return;
+  }
+  radio_driver.setRxDutyCycleEnabled(on);
+}
+#endif
 // Auto-retry sends until the mesh confirms them (echo/ACK) — mikecarper's #207 retry train.
 // Persists + applies live; OFF stops new trains, an in-flight one finishes its schedule.
 static void radioRetryEchoToggleCb(lv_event_t* e) {
@@ -19750,6 +19822,11 @@ static void buildRadioSettings() {
       setChoiceRow(c, "High-gain receiver (FEM LNA)", help, modes, 3, touchPrefsGetFemLnaMode(), radioFemLnaModeCb);
     }
 #endif
+#if defined(WADA_RX_POWER_SAVING)
+    setSwitchRow(c, "LoRa RX power saving (experimental)",
+                 "Short preambles can be missed, and sending can interrupt reception. Incompatible radio settings use continuous receive.",
+                 touchPrefsGetRxDutyCycle(), radioRxDutyCycleToggleCb);
+#endif
     setSwitchRow(c, "Buffered receive (experimental)", "Reads packets on a background task so a busy screen can't drop them.",
                  touchPrefsGetRxQueue(), radioRxQueueToggleCb);
 #if !defined(WADA_WEB) && !defined(HAS_TANMATSU)
@@ -20122,10 +20199,16 @@ static void sysInfoTextLive(char* buf, size_t cap) {
   const uint32_t rx_err  = radio_driver.getPacketsRecvErrors();
   const uint32_t rx_lost = (rx_evt > rx_ok + rx_err) ? (rx_evt - rx_ok - rx_err) : 0;
   p += snprintf(buf + p, cap - p,
-                "LoRa RX\n  heard: %lu  read: %lu  err: %lu\n  late-lost: %lu  qdrop: %lu  buffered: %s\n\n",
+                "LoRa RX\n  heard: %lu  read: %lu  err: %lu\n  late-lost: %lu  qdrop: %lu  buffered: %s\n",
                 (unsigned long)rx_evt, (unsigned long)rx_ok, (unsigned long)rx_err,
                 (unsigned long)rx_lost, (unsigned long)radio_driver.getRxQueueDrops(),
                 radio_driver.rxQueueEnabled() ? "on" : "off");
+#if defined(WADA_RX_POWER_SAVING)
+  p += snprintf(buf + p, cap - p, "  RX power saving: %s\n",
+                !touchPrefsGetRxDutyCycle() ? "off" :
+                radio_driver.rxDutyCycleActive() ? "active" : "continuous RX");
+#endif
+  p += snprintf(buf + p, cap - p, "\n");
 
   // Chat-history store health. Two failure modes this exposes that are
   // otherwise invisible: (a) the "wrong backend" trap — a boot whose SD mount
@@ -20413,6 +20496,18 @@ static void tsTopBlockerText(char* out, size_t cap) {
            (unsigned)touchSleep::blockedPct(top));
 }
 
+#if defined(WADA_EXPERIMENTAL_PM_SLEEP)
+static void tsPmStatusText(char* out, size_t cap) {
+  const unsigned parked = touchSleep::pctAsleep();
+  if (touchSleep::pmReady()) {
+    snprintf(out, cap, "Parked %u%% · PM windows %lu", parked,
+             (unsigned long)touchSleep::pmWindowCount());
+  } else {
+    snprintf(out, cap, "Parked %u%% · PM unavailable", parked);
+  }
+}
+#endif
+
 #if defined(HAS_TDECK_GT911)
 // Re-render the idle-sleep instrumentation labels ~1 Hz while the Lock settings
 // panel is open. Mirrors the refreshSysInfo() guard: skip if the right sheet is
@@ -20431,10 +20526,14 @@ static void refreshSleepDiag(unsigned long now) {
   next = now + 1000;
 
   char buf[64];
+#if defined(WADA_EXPERIMENTAL_PM_SLEEP)
+  tsPmStatusText(buf, sizeof buf);
+#else
   snprintf(buf, sizeof buf, "%s · cycles %lu · asleep %u%%",
            touchSleep::isSleeping() ? "sleeping" : "awake",
            (unsigned long)touchSleep::wakeCount(),
            (unsigned)touchSleep::pctAsleep());
+#endif
   lv_label_set_text(s_sleep_diag_lbl, buf);
 
   char held[64]; tsTopBlockerText(held, sizeof held);
@@ -20742,6 +20841,14 @@ static void msgFlashToggleCb(lv_event_t* e) {
 
 // 12-hour vs 24-hour clock. Applies on the next time render (status bar, chat
 // rows, message bubbles).
+static void meshClockToggleCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
+  const bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+#if defined(ESP32)
+  touchPrefsSetMeshClock(on);
+  s_mesh_clock_pref = on ? 1 : 0;
+#endif
+}
 static void clock12hToggleCb(lv_event_t* e) {
   if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
   const bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
@@ -20790,6 +20897,15 @@ static void sleepIdleToggleCb(lv_event_t* e) {
   updateGlobalStatusBar();
   if (g_lv.task) g_lv.task->showAlert(on ? TR("Battery saver on") : TR("Battery saver off"), 1200);
 }
+
+#if defined(WADA_EXPERIMENTAL_PM_SLEEP)
+static void lightSleepToggleCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
+  const bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+  touchPrefsSetLightSleep(on);
+  touchSleep::setLightSleep(on);
+}
+#endif
 
 // Hard-lock (not just dim) when the screen idles off, so the touchscreen is
 // inert until a deliberate unlock. Cached in s_lock_on_screen_off so the loop's
@@ -21916,6 +22032,40 @@ static void navPosPickCb(lv_event_t* e) {
 static void displayBrightnessRow(lv_obj_t* card);   // defined with the Control Center brightness
 
 static void screenFlashRows(lv_obj_t* card);   // Screen flash settings, with the flash below
+#if CAP_TOUCH && defined(ESP32)
+// Touch wakes the screen (beta_117, #87): cached, it is read on every touch poll.
+static int8_t s_touch_wakes = -1;
+static bool touchWakesScreen() {
+  if (s_touch_wakes < 0) s_touch_wakes = touchPrefsGetTouchWakes() ? 1 : 0;
+  return s_touch_wakes != 0;
+}
+#endif
+static bool touchWakesScreenFwd() {
+#if CAP_TOUCH && defined(ESP32)
+  return touchWakesScreen();
+#else
+  return true;
+#endif
+}
+#if defined(HELTEC_V4_EXPANSION_IO_PIN) && !defined(HELTEC_LORA_V4_R8)
+// The actions an assignable button can take (runBtnAction, in this order).
+static const char* const kBtnActionNames[] = { "Default", "Back", "Home", "Lock", "Send advert", "GPS on/off",
+  "Wi-Fi on/off", "Bluetooth on/off", "Do Not Disturb", "Chats", "Map", "Nothing" };
+static constexpr int kBtnActionCount = (int)(sizeof kBtnActionNames / sizeof kBtnActionNames[0]);
+static void ioButtonRowCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  const bool hold = (uintptr_t)lv_event_get_user_data(e) != 0;
+  const uint8_t next = (uint8_t)((touchPrefsGetIoButton(hold) + 1) % kBtnActionCount);
+  touchPrefsSetIoButton(hold, next);
+  lv_obj_t* row = lv_event_get_current_target(e);
+  if (next == 0) {
+    static char d[40];
+    snprintf(d, sizeof d, "%s (%s)", TR("Default"), hold ? TR("Home") : TR("Back"));
+    setActionValue(row, d);
+  } else setActionValue(row, TR(kBtnActionNames[next]));
+}
+#endif
+
 static void buildDisplayPage() {
   // The screen: how bright it is and how long it stays lit.
   {
@@ -21927,6 +22077,17 @@ static void buildDisplayPage() {
                                                 screenTimeoutSliderReleasedCb, TR("30 sec"), TR("Never"),
                                                 &g_set_modal.screen_to_value);
     screenTimeoutLabelRefresh(timeout_index);
+// Not where touch is the only way to wake it: the CrowPanels and the Attaky have no button.
+#if CAP_TOUCH && defined(ESP32) && !defined(HAS_TDECK_PRO) && !defined(HAS_CROWPANEL_35) && !defined(HAS_CROWPANEL_50) && \
+    !defined(HAS_CROWPANEL_P4_101) && !defined(ATTAKY_MESH_SERIES)
+    setSwitchRow(c, "Touch wakes the screen", "Off: with the screen dark, touches are ignored and a button or key wakes it, so it does not wake in a pocket.",
+                 touchWakesScreen(), +[](lv_event_t* e) {
+                   if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
+                   const bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+                   touchPrefsSetTouchWakes(on);
+                   s_touch_wakes = on ? 1 : 0;
+                 });
+#endif
 #if defined(HAS_TANMATSU)
     // The envelope LED: a flash on a new message, a soft breath while any are unread.
     setSwitchRow(c, "Message LED", "Flashes on a new message and breathes while any are unread.",
@@ -22079,6 +22240,20 @@ static void buildDisplayPage() {
     setSwitchRow(c, "Temperature in Fahrenheit", nullptr, tempF(), tempFToggleCb);
 #endif
   }
+#if defined(HELTEC_V4_EXPANSION_IO_PIN) && !defined(HELTEC_LORA_V4_R8)
+  {
+    // The Expansion Kit's IO button (#419): what a press and a hold do. Tap to step.
+    lv_obj_t* c = setCard("Buttons");
+    for (int hold = 0; hold < 2; ++hold) {
+      const uint8_t a = touchPrefsGetIoButton(hold != 0);
+      static char d[2][40];
+      if (a == 0) snprintf(d[hold], sizeof d[hold], "%s (%s)", TR("Default"), hold ? TR("Home") : TR("Back"));
+      else snprintf(d[hold], sizeof d[hold], "%s", TR(kBtnActionNames[a < kBtnActionCount ? a : 0]));
+      setActionRow(c, LV_SYMBOL_KEYBOARD, hold ? "IO button, hold" : "IO button, press", d[hold],
+                   ioButtonRowCb, (void*)(uintptr_t)hold, SET_NORMAL, false);
+    }
+  }
+#endif
 }
 
 // ---- Settings > GPS -----------------------------------------------------------------
@@ -22362,6 +22537,53 @@ static void vibChoiceCb(lv_event_t* e) {
   setChoicePick(row, i);
 }
 #endif
+static void buildAlertLevelsCard() {
+    // Notification levels (beta_117, #295): the default for each kind of message. A channel
+    // or contact can have its own (hold it in the chat list). Silent keeps the unread
+    // badge only; Persistent reminds until the chat is read.
+    lv_obj_t* c = setCard("Alerts");
+    const char* lv3[] = { TR("Silent"), TR("Single"), TR("Persistent") };
+    struct K { const char* title; const char* help; uint8_t kind; };
+    static const K ks[] = {
+      { "Channel messages", nullptr, notifyPrefs::K_MSG },
+      { "Direct messages", nullptr, notifyPrefs::K_DM },
+      { "@ mentions", "A mention has its own level and sound, so it can get through when its channel is quiet.", notifyPrefs::K_MEN },
+    };
+    for (const K& k : ks) {
+      lv_obj_t* row = setChoiceRow(c, k.title, k.help, lv3, 3, notifyPrefs::defaultLevel(k.kind) - 1, +[](lv_event_t* e) {
+        if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+        const int i = setChoiceIndex(e);
+        if (i < 0 || i > 2) return;
+        lv_obj_t* r = lv_obj_get_parent(lv_event_get_current_target(e));
+        const uint8_t kind = (uint8_t)(uintptr_t)lv_obj_get_user_data(r);
+        const uint8_t lvl = (uint8_t)(i + 1);
+        notifyPrefs::setDefaultLevel(kind, lvl);
+        // Keep the old switches in step: other paths and older backups read them.
+        const bool on = lvl != notifyPrefs::LVL_SILENT;
+        if (kind == notifyPrefs::K_DM) touchPrefsSetSoundDirect(on);
+        else if (kind == notifyPrefs::K_MEN) touchPrefsSetSoundMentions(on);
+        else touchPrefsSetSoundMessages(on);
+        setChoicePick(r, i);
+        if (on && soundPreviewAllowed())
+          uiPlaySlot(kind == notifyPrefs::K_DM ? TOUCH_SND_DM : kind == notifyPrefs::K_MEN ? TOUCH_SND_MEN : TOUCH_SND_MSG);
+      });
+      lv_obj_set_user_data(row, (void*)(uintptr_t)k.kind);
+    }
+    const char* rem[] = { "1 min", "2 min", "5 min", "10 min" };
+    static const uint8_t kRem[] = { 1, 2, 5, 10 };
+    int ri = 1;
+    for (int i = 0; i < 4; i++) if (kRem[i] == notifyPrefs::remindMinutes()) ri = i;
+    setChoiceRow(c, "First reminder after", "Persistent alerts remind you again after this, then at doubling intervals up to 15 minutes, for about an hour or until the chat is read.",
+                 rem, 4, ri, +[](lv_event_t* e) {
+      if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+      static const uint8_t kR[] = { 1, 2, 5, 10 };
+      const int i = setChoiceIndex(e);
+      if (i < 0 || i > 3) return;
+      notifyPrefs::setRemindMinutes(kR[i]);
+      setChoicePick(lv_obj_get_parent(lv_event_get_current_target(e)), i);
+    });
+}
+
 static void buildSoundPage() {
 #if defined(ATTAKY_MESH_SERIES)
   {
@@ -22449,13 +22671,7 @@ static void buildSoundPage() {
                                  ko, 3, vibKeyLevel(), vibChoiceCb);
   }
 #endif
-  {
-    lv_obj_t* c = setCard("Play a sound for");
-    setSwitchRow(c, "Messages", nullptr, touchPrefsGetSoundMessages(), toggleMessageSoundCb);
-    setSwitchRow(c, "Direct messages", nullptr, touchPrefsGetSoundDirect(), toggleDirectSoundCb);
-    setSwitchRow(c, "@ mentions", "A mention has its own sound and switch, so it can get through when messages are quiet.",
-                 touchPrefsGetSoundMentions(), toggleMentionSoundCb);
-  }
+  buildAlertLevelsCard();
 #if CAP_SOUND_FILES
   {
     // Each event's sound: the built-in chime, or a 16-bit PCM WAV from /sounds/ or the card.
@@ -22503,6 +22719,7 @@ static void buildSoundPage() {
     lv_obj_t* c = setCard("");
     setNote(c, "This device has no speaker.", SET_TONE_INFO);
   }
+  buildAlertLevelsCard();   // the levels still decide the glance, the flash and the reminders
 #endif
 }
 
@@ -22519,6 +22736,16 @@ static void buildClockPage() {
     setSwitchRow(c, "12-hour clock", nullptr, touchPrefsGetClock12h(), clock12hToggleCb);
 #endif
   }
+#if defined(ESP32)
+  {
+    // #939: with no GPS, network or phone, show the time two nodes with verified keys
+    // agree on (within 15 minutes) instead of "Clock not set". It is only ever moved
+    // forward and any real source replaces it.
+    lv_obj_t* c = setCard("Without GPS or Wi-Fi");
+    setSwitchRow(c, "Use time from the mesh", "Shows the time once two different nodes agree on it. It can be a few minutes off; GPS, Wi-Fi or the phone replace it.",
+                 touchPrefsGetMeshClock(), meshClockToggleCb);
+  }
+#endif
   {
     lv_obj_t* c = setCard("Set the time");
     setActionRow(c, UI_ICON_REFRESH_CW, "Sync clock from system", nullptr, syncClockCb, nullptr, SET_NORMAL, false);
@@ -22803,7 +23030,7 @@ static void buildBatteryPage() {
   {
     lv_obj_t* c = setCard("Power");
     const char* reason = tsBlockReason();
-    setSwitchRow(c, "Battery saver", reason ? reason : "Experimental. Slows the processor while the screen is off (Bluetooth and Wi-Fi keep "
+    setSwitchRow(c, "Battery saver", reason ? reason : "Slows the processor while the screen is off (Bluetooth, Wi-Fi and the phone app keep "
                  "working), lets the GPS rest between position checks and keeps a moving background still.",
 #if defined(ESP32)
                  touchPrefsGetSleepIdle(),
@@ -22811,6 +23038,32 @@ static void buildBatteryPage() {
                  false,
 #endif
                  sleepIdleToggleCb);
+#if defined(WADA_EXPERIMENTAL_PM_SLEEP)
+    // guilhem's #960: the chip light-sleeps inside the saver's parks.
+    setSwitchRow(c, "Light sleep (experimental)", "With the battery saver on, the chip sleeps between tasks while the screen is off, Wi-Fi and Bluetooth are off and it runs on battery. LoRa still wakes it.",
+                 touchPrefsGetLightSleep(), lightSleepToggleCb);
+#endif
+#if defined(ESP32) && defined(BLE_PIN_CODE) && !defined(WADA_WEB)
+    // Bluetooth idle-off (beta_117): see MultiTransportCompanionInterface::tickBlePower.
+    if (g_lv.task && g_lv.task->hasBleCapability()) {
+      static const uint8_t kMins[] = { 0, 5, 15, 30, 60 };
+      const char* after[] = { TR("Never"), "5 min", "15 min", "30 min", "1 h" };
+      const uint8_t cur = touchPrefsGetBleIdleMin();
+      int picked = 0;
+      for (int i = 0; i < 5; ++i) if (kMins[i] == cur) picked = i;
+      setChoiceRow(c, "Bluetooth off when no phone",
+                   "With the screen dark and no phone connected, Bluetooth stops after this long. "
+                   "Waking the screen turns it back on, so the app can reconnect.",
+                   after, 5, picked, +[](lv_event_t* e) {
+                     if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+                     static const uint8_t kM[] = { 0, 5, 15, 30, 60 };
+                     const int i = setChoiceIndex(e);
+                     if (i < 0 || i > 4) return;
+                     touchPrefsSetBleIdleMin(kM[i]);
+                     setChoicePick(lv_obj_get_parent(lv_event_get_current_target(e)), i);
+                   });
+    }
+#endif
 #if defined(TLORA_PAGER)
     // The percentage is the fuel gauge's own state of charge, not a voltage curve:
     // nothing to calibrate (and "hold to reset" has no key equivalent here).
@@ -22841,6 +23094,13 @@ static void buildBatteryPage() {
                      setChoicePick(lv_obj_get_parent(lv_event_get_current_target(e)), i);
                    });
     }
+#endif
+#if CAP_LOWBATT_GUARD
+    setSwitchRow(c, "Low battery switch-off", "Switches the device off when the battery drops to 3.4 V, so it is never run flat.",
+                 touchPrefsGetLowBattWarn(), +[](lv_event_t* e) {
+                   if (lv_event_get_code(e) == LV_EVENT_VALUE_CHANGED)
+                     touchPrefsSetLowBattWarn(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+                 });
 #endif
 #if defined(HAS_THINKNODE_M9)
     setSwitchRow(c, "Low battery warning", "Warns at 20%, again at 10%, and enters deep sleep at 3% so the battery is never run flat.",
@@ -23390,6 +23650,12 @@ static void showConfirm(const char* msg, const char* ok_label, SimpleCb on_confi
                         bool actions_only_nav, bool focus_confirm) {
   confirmDismiss();
   s_confirm_cb = on_confirm;
+#if !CAP_TOUCH
+  // Keys only (M9, X2, Pager, Tanmatsu): a short question needs no focus stop on its text,
+  // which read as "skipping through the text" between Cancel and Delete (#432). A long one
+  // keeps it, so the keys can still scroll it.
+  if (!actions_only_nav && msg && strlen(msg) < 160) actions_only_nav = true;
+#endif
   // Fixed navigation's help text and option details: a message with only a Close button.
   const bool info_only = fixedNavigationEnabled() && !on_confirm && !ok_label;
   s_confirm_owner = s_confirm_owner_next;
@@ -25275,6 +25541,11 @@ static void mqttSaveCb(lv_event_t* e) {
   bool pub_ch = !g_set_modal.mqtt_ch_sw || lv_obj_has_state(g_set_modal.mqtt_ch_sw, LV_STATE_CHECKED);
   bool pub_dm = g_set_modal.mqtt_dm_sw && lv_obj_has_state(g_set_modal.mqtt_dm_sw, LV_STATE_CHECKED);
   MqttBridge::saveConfig(host, port, user, pwd, pub_dm, pub_ch, psk, en);
+#if CAP_MQTT_OBSERVER
+  if (g_set_modal.mqtt_obs_sw && g_set_modal.mqtt_iata_ta)
+    MqttBridge::saveObserver(lv_obj_has_state(g_set_modal.mqtt_obs_sw, LV_STATE_CHECKED),
+                             lv_textarea_get_text(g_set_modal.mqtt_iata_ta));
+#endif
   { SdNvsPrefs p; if (p.begin("mqtt", false)) { p.putBool("consent", consent); p.end(); } }   // file-backed, not NVS (GH #128)
   mqtt_bridge.reloadConfig();
   // The page stays open, and a second Save must still find its fields:
@@ -25325,11 +25596,23 @@ static void buildMqttSettings() {
     m9AttachSymbolButton(g_set_modal.mqtt_psk_ta);
   }
 
+#if CAP_MQTT_OBSERVER
+  // Observer upload (beta_117): the raw packets, for a CoreScope or LetsMesh server.
+  {
+    lv_obj_t* c = setCard("Observer");
+    setNote(c, "Uploads every packet this radio hears, with its signal, the way MeshCore observers feed CoreScope. Channels the server knows can be read there. No position is sent. The server's operator gives you the broker and a login.");
+    g_set_modal.mqtt_obs_sw = setSwitchRow(c, "Upload packets as an observer", nullptr, false, nullptr);
+    g_set_modal.mqtt_iata_ta = setField(c, "Region code", "The server's code for your area, often an airport code such as BRU", 7);
+    taSetPlaceholder(g_set_modal.mqtt_iata_ta, "BRU");
+  }
+#endif
+
   // The current config.
   {
     SdNvsPrefs p;   // file-backed, matches MqttBridge (GH #128)
     bool cur_en = false, cur_dm = false, cur_ch = true, cur_consent = false;
     char cur_host[64] = {}, cur_port_s[8] = "1883", cur_user[32] = {}, cur_pwd[32] = {}, cur_psk[33] = {};
+    bool cur_obs = false; char cur_iata[8] = {};
     if (p.begin("mqtt", true)) {
       cur_en = p.getBool("en", false);
       cur_dm = p.getBool("dm", false);
@@ -25341,8 +25624,16 @@ static void buildMqttSettings() {
       if (p.isKey("user")) p.getString("user", cur_user, sizeof(cur_user));
       if (p.isKey("pwd"))  p.getString("pwd",  cur_pwd,  sizeof(cur_pwd));
       if (p.isKey("psk"))  p.getString("psk",  cur_psk,  sizeof(cur_psk));
+      cur_obs = p.getBool("obs", false);
+      if (p.isKey("iata")) p.getString("iata", cur_iata, sizeof(cur_iata));
       p.end();
     }
+#if CAP_MQTT_OBSERVER
+    if (cur_obs) lv_obj_add_state(g_set_modal.mqtt_obs_sw, LV_STATE_CHECKED);
+    lv_textarea_set_text(g_set_modal.mqtt_iata_ta, cur_iata);
+#else
+    (void)cur_obs;
+#endif
     if (cur_consent) {
       lv_obj_add_state(g_set_modal.mqtt_consent_cb, LV_STATE_CHECKED);
       setSwitchEnable(g_set_modal.mqtt_en_sw, true);   // consent already given: unlock
@@ -28784,6 +29075,11 @@ static uint16_t batteryMvSmoothed() {
 }
 
 static int batteryPercentFromMv(uint16_t mv);   // fwd decl (icon derives from %)
+// The reading the status bar last showed. The control panel shows the same one, so the
+// two never disagree: each used to read the (load-dependent) voltage at its own moment,
+// and the panel kept its first reading while it stayed open (88% vs 96% side by side).
+static uint16_t s_batt_view_mv  = 0;
+static int      s_batt_view_pct = -1;
 static const char* batteryGlyphForMv(uint16_t mv) {
   if (mv == 0)               return LV_SYMBOL_BATTERY_EMPTY;
   if (batteryIsCharging(mv)) return LV_SYMBOL_CHARGE;   // on USB power
@@ -28841,16 +29137,12 @@ static int batteryPercentFromMv(uint16_t mv) {
     return 0;
   }
 #endif
-  // Li-ion curve: EMPTY = 3.30 V or the picked "Empty at", FULL = the calibrated
-  // full (default 4.20 V). While charging the rail reads above full (charger-driven)
-  // — cap at 100 rather than show a bogus number; the real cell % isn't observable here.
+  // The shared Li-ion discharge curve (BattCurve.h), stretched between the picked
+  // "Empty at" (default 3.30 V) and the calibrated full (default 4.19 V). While
+  // charging the rail reads above full (charger-driven): capped at 100, as the real
+  // cell % is not observable here.
   if (mv == 0) return -1;
-  const uint16_t full = batteryFullMv();
-  uint16_t empty = batteryEmptyMv();
-  if (full < empty + 300) empty = 3300;   // a low calibrated full: keep a usable span
-  if (mv >= full)  return 100;
-  if (mv <= empty) return 0;
-  return (int)((mv - empty) * 100 / (full - empty));
+  return batt_curve::percent(mv, batteryFullMv(), batteryEmptyMv());
 }
 
 // Calibrate-battery action (Device settings). SHORT_CLICKED captures the current
@@ -29708,10 +30000,14 @@ static void openBatteryChartWindow() {
   by += LV_MAX(18, lh12);
 
   char slp1[64];
+#if defined(WADA_EXPERIMENTAL_PM_SLEEP)
+  tsPmStatusText(slp1, sizeof slp1);
+#else
   snprintf(slp1, sizeof slp1, "%s \xc2\xb7 cycles %lu \xc2\xb7 asleep %u%%",
            touchSleep::isSleeping() ? "sleeping" : "awake",
            (unsigned long)touchSleep::wakeCount(),
            (unsigned)touchSleep::pctAsleep());
+#endif
   lv_obj_t* slp1l = lv_label_create(card);
   lv_label_set_text(slp1l, slp1);
   lv_obj_set_style_text_font(slp1l, f12, LV_PART_MAIN);
@@ -35478,7 +35774,7 @@ static lv_color_t  s_spec_heat_lut[64];
 
 // The single source of truth the main loop reads to decide whether to skip
 // the_mesh.loop() (so the mesh stays off the radio while we sweep). Set true on
-// open, cleared in closeSpectrumPage() ONLY AFTER the mesh params are restored.
+// open, cleared in spectrumRestoreRadio() after RX is handed back to the mesh.
 static bool s_spectrum_active = false;
 
 // dBm -> RGB565 colour ramp (deep blue floor -> cyan -> green -> yellow -> red).
@@ -35546,14 +35842,14 @@ static void spectrumUpdateFloor() {
 // across a ~1 ms dwell, which actually catches the brief LoRa bursts a single 300 µs
 // snapshot almost always missed. (The mesh is paused — spectrumOwnsRadio() — so nothing
 // else touches the modem while we hop it across the band.)
-static bool spectrumSweepChunk() {
-  const int      start_pos = s_spec_pos;
-  const uint32_t t_chunk0  = micros();
-  int end = s_spec_pos + s_spec_chunk;
-  if (end > SPEC_BINS) end = SPEC_BINS;
 #if defined(RADIO_CLASS)
-  for (int i = s_spec_pos; i < end; i++) {
-    const float f = s_spec_start + (float)i * s_spec_step;
+// One bin of a sweep: retune to f, arm RX, settle, peak-hold the instantaneous RSSI,
+// park. Returns dBm, -200 when every read was discarded, SPEC_BIN_SKIP when the retune
+// was refused (keep the old value), SPEC_BIN_ABORT when the chip holds BUSY (stop).
+// Shared by the Spectrum page and wada.radio.scan; the caller owns the radio
+// (spectrumTakeRadio + spectrumConfigureModem).
+static const int SPEC_BIN_SKIP = 1, SPEC_BIN_ABORT = 2;
+static int spectrumMeasureBin(float f) {
 #if defined(HAS_THINKNODE_M9)
     // LR1110: skipCalibration — LR1110::setFrequency(f) recalibrates image
     // rejection whenever the retune jumps >= 20 MHz, which the 24 MHz wrap
@@ -35563,7 +35859,7 @@ static bool spectrumSweepChunk() {
     // every bin is inside a calibrated band without per-bin work.
     // If the retune itself fails, skip the bin's reads (keep its previous
     // value) rather than attributing the OLD frequency's RSSI to this bin.
-    if (radio.setFrequency(f, true) != RADIOLIB_ERR_NONE) continue;   // retune (chip stays in standby on the new freq)
+    if (radio.setFrequency(f, true) != RADIOLIB_ERR_NONE) return SPEC_BIN_SKIP;   // retune (chip stays in standby on the new freq)
 #elif defined(USE_LR2021)
     // LR2021: same skipCalibration reason as the LR1110 above (the 24 MHz wrap
     // re-ran a front-end calibration every sweep). The mesh channel's own
@@ -35571,12 +35867,12 @@ static bool spectrumSweepChunk() {
     // 20 MHz). A timeout means the chip is holding BUSY: stop this chunk rather
     // than paying the SPI timeout on every remaining bin (#965).
     const int16_t fs = radio.setFrequency(f, true);
-    if (fs == RADIOLIB_ERR_SPI_CMD_TIMEOUT) break;
-    if (fs != RADIOLIB_ERR_NONE) continue;
+    if (fs == RADIOLIB_ERR_SPI_CMD_TIMEOUT) return SPEC_BIN_ABORT;
+    if (fs != RADIOLIB_ERR_NONE) return SPEC_BIN_SKIP;
 #else
     // Same skip-on-failure as the LR1110 branch: a rejected retune must not
     // attribute the old frequency's RSSI to this bin.
-    if (radio.setFrequency(f) != RADIOLIB_ERR_NONE) continue;   // retune (chip -> standby on the new freq)
+    if (radio.setFrequency(f) != RADIOLIB_ERR_NONE) return SPEC_BIN_SKIP;   // retune (chip -> standby on the new freq)
 #endif
 #if defined(TLORA_PAGER_UNIFIED)
     radio.startSpectrumReceive();
@@ -35644,6 +35940,21 @@ static bool spectrumSweepChunk() {
 #elif defined(USE_LR2021)
     radio.standby(RADIOLIB_LR2021_STANDBY_XOSC);   // keep the TCXO running between bins
 #endif
+  return peak;
+}
+#endif
+
+static bool spectrumSweepChunk() {
+  const int      start_pos = s_spec_pos;
+  const uint32_t t_chunk0  = micros();
+  int end = s_spec_pos + s_spec_chunk;
+  if (end > SPEC_BINS) end = SPEC_BINS;
+#if defined(RADIO_CLASS)
+  for (int i = s_spec_pos; i < end; i++) {
+    const float f = s_spec_start + (float)i * s_spec_step;
+    const int peak = spectrumMeasureBin(f);
+    if (peak == SPEC_BIN_ABORT) break;
+    if (peak == SPEC_BIN_SKIP) continue;
     if (peak > -200) s_spec_rssi[i] = (int16_t)peak;   // every read discarded -> keep the old bin
   }
 #else
@@ -36008,17 +36319,24 @@ static void spectrumRestoreRadio() {
   // the last swept frequency. If we just hand back, the mesh's recvRaw() sees STATE_RX,
   // skips startReceive(), and the node goes DEAF. Re-arm RX here on the mesh channel so
   // the chip's reality matches the wrapper state and packets flow again immediately.
-  radio.startReceive();
+  // With RX power saving active the suspend put the wrapper in idle instead, and the
+  // mesh's next recvRaw() starts the duty-cycled receive itself.
+#if defined(WADA_RX_POWER_SAVING)
+  if (!radio_driver.rxDutyCycleActive())
+#endif
+  {
+    radio.startReceive();
 #if defined(HAS_THINKNODE_M9)
-  (void)radio_driver.isInRecvMode();  // drain any stale DIO1 flag latched during sweep
+    (void)radio_driver.isInRecvMode();  // drain any stale DIO1 flag latched during sweep
 #endif
+  }
 #endif
-  s_spectrum_active = false;          // hand the radio back; the mesh keeps RX armed
+  radio_driver.rxQueueSuspend(false); // resumes the buffered-receive drain (no-op if off)
+  s_spectrum_active = false;
 }
 
 static void closeSpectrumPage() {
   spectrumRestoreRadio();             // ALWAYS restore before tearing the page down
-  radio_driver.rxQueueSuspend(false); // resume the buffered-receive drain task (no-op if off)
   if (s_spec_timer) { lv_timer_del(s_spec_timer); s_spec_timer = nullptr; }
   if (s_spec_root)  { popupClose(&s_spec_root); }
   s_spec_chart = nullptr; s_spec_ser = nullptr; s_spec_wf = nullptr;
@@ -38059,8 +38377,10 @@ static void openRemotePage() {
 }
 #endif  // CAP_REMOTE_ACCESS
 
-static void openSpectrumPage() {
-  closeSpectrumPage();
+// Take the radio from the mesh for a sweep (the Spectrum page, wada.radio.scan):
+// let an on-air send finish (M9), and park the buffered-receive drain task.
+// spectrumRestoreRadio() hands it back.
+static void spectrumTakeRadio() {
 #if defined(HAS_THINKNODE_M9)
   // A mesh transmit may be ON AIR right now: sends are asynchronous (startSendRaw
   // arms the chip and returns while the packet is still transmitting), and this
@@ -38099,6 +38419,38 @@ static void openSpectrumPage() {
   radio_driver.radioAcquire();
   radio_driver.rxQueueSuspend(true);
   radio_driver.radioRelease();
+}
+// Configure the modem once for a sweep over [start, stop] MHz.
+static void spectrumConfigureModem(float start, float stop) {
+#if defined(RADIO_CLASS)
+  // Configure the modem ONCE for the scan: a narrow resolution bandwidth so adjacent
+  // bins resolve, and boosted RX gain for sensitivity. The per-bin sweep then only
+  // changes frequency, which keeps each bin fast. (Restored to mesh config on close.)
+  // Drop to standby FIRST: the chip is still in mesh RX at this point, and the
+  // datasheets describe these config commands as standby-mode commands. Whether the
+  // silicon actually rejects them from RX is unverified — but one SPI command is
+  // cheap hardening against the first sweep running on stale modem config.
+  radio.standby();
+#if defined(TLORA_PAGER_UNIFIED)
+  radio.spectrumCalibrate(start, stop);
+#elif defined(HAS_THINKNODE_M9)
+  // LR1110: image rejection is only calibrated where the chip was told to
+  // calibrate it — begin() covered mesh_freq ±4 MHz, NOT this ±12 MHz span. One
+  // CalibImage over the whole span (legal from the RC standby above, a few ms,
+  // once per open) makes every bin's skipCalibration retune within spec; the
+  // close path re-runs the mesh's own ±4 MHz calibration on the way out.
+  radio.calibrateImageRejection(start, stop);
+#endif
+  radio.setBandwidth(SPEC_RBW_KHZ);
+  radio.setRxBoostedGainMode(true);
+#else
+  (void)start; (void)stop;
+#endif
+}
+
+static void openSpectrumPage() {
+  closeSpectrumPage();
+  spectrumTakeRadio();
   const lv_coord_t sw = lv_disp_get_hor_res(nullptr);
   const lv_coord_t sh = lv_disp_get_ver_res(nullptr);
   const int H = sh - STATUSBAR_H;
@@ -38124,28 +38476,7 @@ static void openSpectrumPage() {
   s_spec_yhi   = -80;
   for (int i = 0; i < SPEC_BINS; i++) s_spec_rssi[i] = SPEC_DBM_MIN;
   s_spectrum_active = true;   // from here the mesh is OFF the radio (main loop skips the_mesh.loop())
-#if defined(RADIO_CLASS)
-  // Configure the modem ONCE for the scan: a narrow resolution bandwidth so adjacent
-  // bins resolve, and boosted RX gain for sensitivity. The per-bin sweep then only
-  // changes frequency, which keeps each bin fast. (Restored to mesh config on close.)
-  // Drop to standby FIRST: the chip is still in mesh RX at this point, and the
-  // datasheets describe these config commands as standby-mode commands. Whether the
-  // silicon actually rejects them from RX is unverified — but one SPI command is
-  // cheap hardening against the first sweep running on stale modem config.
-  radio.standby();
-#if defined(TLORA_PAGER_UNIFIED)
-  radio.spectrumCalibrate(start, stop);
-#elif defined(HAS_THINKNODE_M9)
-  // LR1110: image rejection is only calibrated where the chip was told to
-  // calibrate it — begin() covered mesh_freq ±4 MHz, NOT this ±12 MHz span. One
-  // CalibImage over the whole span (legal from the RC standby above, a few ms,
-  // once per open) makes every bin's skipCalibration retune within spec; the
-  // close path re-runs the mesh's own ±4 MHz calibration on the way out.
-  radio.calibrateImageRejection(start, stop);
-#endif
-  radio.setBandwidth(SPEC_RBW_KHZ);
-  radio.setRxBoostedGainMode(true);
-#endif
+  spectrumConfigureModem(start, stop);
 
   s_spec_root = lv_obj_create(lv_layer_top());
   lv_obj_remove_style_all(s_spec_root);
@@ -38539,6 +38870,36 @@ static void openSpectrumPage() {
   s_spec_timer = lv_timer_create(spectrumTimerCb, 8, nullptr);
   lv_obj_move_foreground(s_spec_root);
   lv_obj_move_foreground(g_statusbar.root);   // keep the tall title bar above this page
+}
+
+// wada.radio.scan (beta_117, the Site check app): a blocking sweep for an app, with
+// the Spectrum page's own per-bin measurement. At most `max` bins (the binding caps
+// it at 64, ~0.35 s at ~5.5 ms a bin). Returns the bin count, -1 when the radio is
+// busy (Spectrum open, or not in RX: a send may be on air; try again), -2 when this
+// board has no raw radio (the Tanmatsu's LoRa bridge), -3 for a bad range.
+int luaHostRadioScan(float from, float to, float step, int16_t* out, int max) {
+#if defined(RADIO_CLASS)
+  if (!out || max <= 0 || !(step > 0.0f) || to < from) return -3;
+  if (from < SPEC_FMIN_MHZ || to > SPEC_FMAX_MHZ) return -3;
+  if (s_spectrum_active || s_spec_root) return -1;
+  if (!radio_driver.isInRecvMode()) return -1;
+  int n = (int)((to - from) / step + 1.5f);
+  if (n > max) n = max;
+  if (n < 1) n = 1;
+  spectrumTakeRadio();
+  s_spectrum_active = true;   // the main loop leaves the radio alone until the restore
+  spectrumConfigureModem(from, from + step * (float)(n - 1));
+  for (int i = 0; i < n; ++i) {
+    const int v = spectrumMeasureBin(from + step * (float)i);
+    if (v == SPEC_BIN_ABORT) { n = i; break; }
+    out[i] = (v == SPEC_BIN_SKIP || v <= -200) ? (int16_t)-200 : (int16_t)v;
+  }
+  spectrumRestoreRadio();
+  return n;
+#else
+  (void)from; (void)to; (void)step; (void)out; (void)max;
+  return -2;
+#endif
 }
 
 // Read by main.cpp's loop(): true while the Spectrum app owns the radio, so the
@@ -40854,7 +41215,11 @@ int luaStoreHttpRequestOpaque(void* client, void* http, const char* method, cons
 // Bluetooth on never started lwIP, and a TLS connect there asserts in the TCP/IP
 // task instead of failing.
 bool luaHostWifiUp() {
+#if defined(WADA_WEB)
+  return WiFi.status() == WL_CONNECTED;   // the browser / simulator: online, but no address of its own
+#else
   return WiFi.status() == WL_CONNECTED && (uint32_t)WiFi.localIP() != 0;
+#endif
 }
 
 // Lua's http_get / http_post / request run on the tile worker, which only exists
@@ -40916,7 +41281,134 @@ static const char kLuaTlsRoots[] =
     "zj0EAwMDaAAwZQIwe3lORlCEwkSHRhtFcP9Ymd70/aTSVaYgLXTWNLxBo1BfASdW\n"
     "tL4ndQavEi51mI38AjEAi/V3bNTIZargCyzuFJ0nN6T5U6VR5CmD1/iQMVtCnwr1\n"
     "/q4AaOeMSQ+2b1tbFfLn\n"
-    "-----END CERTIFICATE-----\n";
+    "-----END CERTIFICATE-----\n"
+    // beta_117: more roots, so a server the user types in (a CoreScope instance, their own
+    // API) verifies too. GTS Root R1/R4: Google Trust Services, which issues for most
+    // Cloudflare-fronted hosts. Then, except on the Pagers and the Tanmatsu (flash), DigiCert Global Root G2,
+    // USERTrust RSA (Sectigo) and Amazon Root CA 1. From the macOS system root store.
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIFVzCCAz+gAwIBAgINAgPlk28xsBNJiGuiFzANBgkqhkiG9w0BAQwFADBHMQsw\n"
+    "CQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEU\n"
+    "MBIGA1UEAxMLR1RTIFJvb3QgUjEwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAw\n"
+    "MDAwWjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZp\n"
+    "Y2VzIExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjEwggIiMA0GCSqGSIb3DQEBAQUA\n"
+    "A4ICDwAwggIKAoICAQC2EQKLHuOhd5s73L+UPreVp0A8of2C+X0yBoJx9vaMf/vo\n"
+    "27xqLpeXo4xL+Sv2sfnOhB2x+cWX3u+58qPpvBKJXqeqUqv4IyfLpLGcY9vXmX7w\n"
+    "Cl7raKb0xlpHDU0QM+NOsROjyBhsS+z8CZDfnWQpJSMHobTSPS5g4M/SCYe7zUjw\n"
+    "TcLCeoiKu7rPWRnWr4+wB7CeMfGCwcDfLqZtbBkOtdh+JhpFAz2weaSUKK0Pfybl\n"
+    "qAj+lug8aJRT7oM6iCsVlgmy4HqMLnXWnOunVmSPlk9orj2XwoSPwLxAwAtcvfaH\n"
+    "szVsrBhQf4TgTM2S0yDpM7xSma8ytSmzJSq0SPly4cpk9+aCEI3oncKKiPo4Zor8\n"
+    "Y/kB+Xj9e1x3+naH+uzfsQ55lVe0vSbv1gHR6xYKu44LtcXFilWr06zqkUspzBmk\n"
+    "MiVOKvFlRNACzqrOSbTqn3yDsEB750Orp2yjj32JgfpMpf/VjsPOS+C12LOORc92\n"
+    "wO1AK/1TD7Cn1TsNsYqiA94xrcx36m97PtbfkSIS5r762DL8EGMUUXLeXdYWk70p\n"
+    "aDPvOmbsB4om3xPXV2V4J95eSRQAogB/mqghtqmxlbCluQ0WEdrHbEg8QOB+DVrN\n"
+    "VjzRlwW5y0vtOUucxD/SVRNuJLDWcfr0wbrM7Rv1/oFB2ACYPTrIrnqYNxgFlQID\n"
+    "AQABo0IwQDAOBgNVHQ8BAf8EBAMCAYYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4E\n"
+    "FgQU5K8rJnEaK0gnhS9SZizv8IkTcT4wDQYJKoZIhvcNAQEMBQADggIBAJ+qQibb\n"
+    "C5u+/x6Wki4+omVKapi6Ist9wTrYggoGxval3sBOh2Z5ofmmWJyq+bXmYOfg6LEe\n"
+    "QkEzCzc9zolwFcq1JKjPa7XSQCGYzyI0zzvFIoTgxQ6KfF2I5DUkzps+GlQebtuy\n"
+    "h6f88/qBVRRiClmpIgUxPoLW7ttXNLwzldMXG+gnoot7TiYaelpkttGsN/H9oPM4\n"
+    "7HLwEXWdyzRSjeZ2axfG34arJ45JK3VmgRAhpuo+9K4l/3wV3s6MJT/KYnAK9y8J\n"
+    "ZgfIPxz88NtFMN9iiMG1D53Dn0reWVlHxYciNuaCp+0KueIHoI17eko8cdLiA6Ef\n"
+    "MgfdG+RCzgwARWGAtQsgWSl4vflVy2PFPEz0tv/bal8xa5meLMFrUKTX5hgUvYU/\n"
+    "Z6tGn6D/Qqc6f1zLXbBwHSs09dR2CQzreExZBfMzQsNhFRAbd03OIozUhfJFfbdT\n"
+    "6u9AWpQKXCBfTkBdYiJ23//OYb2MI3jSNwLgjt7RETeJ9r/tSQdirpLsQBqvFAnZ\n"
+    "0E6yove+7u7Y/9waLd64NnHi/Hm3lCXRSHNboTXns5lndcEZOitHTtNCjv0xyBZm\n"
+    "2tIMPNuzjsmhDYAPexZ3FL//2wmUspO8IFgV6dtxQ/PeEMMA3KgqlbbC1j+Qa3bb\n"
+    "bP6MvPJwNQzcmRk13NfIRmPVNnGuV/u3gm3c\n"
+    "-----END CERTIFICATE-----\n"
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIICCTCCAY6gAwIBAgINAgPlwGjvYxqccpBQUjAKBggqhkjOPQQDAzBHMQswCQYD\n"
+    "VQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIG\n"
+    "A1UEAxMLR1RTIFJvb3QgUjQwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAwMDAw\n"
+    "WjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2Vz\n"
+    "IExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjQwdjAQBgcqhkjOPQIBBgUrgQQAIgNi\n"
+    "AATzdHOnaItgrkO4NcWBMHtLSZ37wWHO5t5GvWvVYRg1rkDdc/eJkTBa6zzuhXyi\n"
+    "QHY7qca4R9gq55KRanPpsXI5nymfopjTX15YhmUPoYRlBtHci8nHc8iMai/lxKvR\n"
+    "HYqjQjBAMA4GA1UdDwEB/wQEAwIBhjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQW\n"
+    "BBSATNbrdP9JNqPV2Py1PsVq8JQdjDAKBggqhkjOPQQDAwNpADBmAjEA6ED/g94D\n"
+    "9J+uHXqnLrmvT/aDHQ4thQEd0dlq7A/Cr8deVl5c1RxYIigL9zC2L7F8AjEA8GE8\n"
+    "p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD\n"
+    "-----END CERTIFICATE-----\n"
+#if !defined(TLORA_PAGER) && !defined(HAS_TANMATSU)   // flash: the Pager's slot, the Tanmatsu's AppFS ceiling
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIDjjCCAnagAwIBAgIQAzrx5qcRqaC7KGSxHQn65TANBgkqhkiG9w0BAQsFADBh\n"
+    "MQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3\n"
+    "d3cuZGlnaWNlcnQuY29tMSAwHgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBH\n"
+    "MjAeFw0xMzA4MDExMjAwMDBaFw0zODAxMTUxMjAwMDBaMGExCzAJBgNVBAYTAlVT\n"
+    "MRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5j\n"
+    "b20xIDAeBgNVBAMTF0RpZ2lDZXJ0IEdsb2JhbCBSb290IEcyMIIBIjANBgkqhkiG\n"
+    "9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuzfNNNx7a8myaJCtSnX/RrohCgiN9RlUyfuI\n"
+    "2/Ou8jqJkTx65qsGGmvPrC3oXgkkRLpimn7Wo6h+4FR1IAWsULecYxpsMNzaHxmx\n"
+    "1x7e/dfgy5SDN67sH0NO3Xss0r0upS/kqbitOtSZpLYl6ZtrAGCSYP9PIUkY92eQ\n"
+    "q2EGnI/yuum06ZIya7XzV+hdG82MHauVBJVJ8zUtluNJbd134/tJS7SsVQepj5Wz\n"
+    "tCO7TG1F8PapspUwtP1MVYwnSlcUfIKdzXOS0xZKBgyMUNGPHgm+F6HmIcr9g+UQ\n"
+    "vIOlCsRnKPZzFBQ9RnbDhxSJITRNrw9FDKZJobq7nMWxM4MphQIDAQABo0IwQDAP\n"
+    "BgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAdBgNVHQ4EFgQUTiJUIBiV\n"
+    "5uNu5g/6+rkS7QYXjzkwDQYJKoZIhvcNAQELBQADggEBAGBnKJRvDkhj6zHd6mcY\n"
+    "1Yl9PMWLSn/pvtsrF9+wX3N3KjITOYFnQoQj8kVnNeyIv/iPsGEMNKSuIEyExtv4\n"
+    "NeF22d+mQrvHRAiGfzZ0JFrabA0UWTW98kndth/Jsw1HKj2ZL7tcu7XUIOGZX1NG\n"
+    "Fdtom/DzMNU+MeKNhJ7jitralj41E6Vf8PlwUHBHQRFXGU7Aj64GxJUTFy8bJZ91\n"
+    "8rGOmaFvE7FBcf6IKshPECBV1/MUReXgRPTqh5Uykw7+U0b6LJ3/iyK5S9kJRaTe\n"
+    "pLiaWN0bfVKfjllDiIGknibVb63dDcY3fe0Dkhvld1927jyNxF1WW6LZZm6zNTfl\n"
+    "MrY=\n"
+    "-----END CERTIFICATE-----\n"
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIF3jCCA8agAwIBAgIQAf1tMPyjylGoG7xkDjUDLTANBgkqhkiG9w0BAQwFADCB\n"
+    "iDELMAkGA1UEBhMCVVMxEzARBgNVBAgTCk5ldyBKZXJzZXkxFDASBgNVBAcTC0pl\n"
+    "cnNleSBDaXR5MR4wHAYDVQQKExVUaGUgVVNFUlRSVVNUIE5ldHdvcmsxLjAsBgNV\n"
+    "BAMTJVVTRVJUcnVzdCBSU0EgQ2VydGlmaWNhdGlvbiBBdXRob3JpdHkwHhcNMTAw\n"
+    "MjAxMDAwMDAwWhcNMzgwMTE4MjM1OTU5WjCBiDELMAkGA1UEBhMCVVMxEzARBgNV\n"
+    "BAgTCk5ldyBKZXJzZXkxFDASBgNVBAcTC0plcnNleSBDaXR5MR4wHAYDVQQKExVU\n"
+    "aGUgVVNFUlRSVVNUIE5ldHdvcmsxLjAsBgNVBAMTJVVTRVJUcnVzdCBSU0EgQ2Vy\n"
+    "dGlmaWNhdGlvbiBBdXRob3JpdHkwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIK\n"
+    "AoICAQCAEmUXNg7D2wiz0KxXDXbtzSfTTK1Qg2HiqiBNCS1kCdzOiZ/MPans9s/B\n"
+    "3PHTsdZ7NygRK0faOca8Ohm0X6a9fZ2jY0K2dvKpOyuR+OJv0OwWIJAJPuLodMkY\n"
+    "tJHUYmTbf6MG8YgYapAiPLz+E/CHFHv25B+O1ORRxhFnRghRy4YUVD+8M/5+bJz/\n"
+    "Fp0YvVGONaanZshyZ9shZrHUm3gDwFA66Mzw3LyeTP6vBZY1H1dat//O+T23LLb2\n"
+    "VN3I5xI6Ta5MirdcmrS3ID3KfyI0rn47aGYBROcBTkZTmzNg95S+UzeQc0PzMsNT\n"
+    "79uq/nROacdrjGCT3sTHDN/hMq7MkztReJVni+49Vv4M0GkPGw/zJSZrM233bkf6\n"
+    "c0Plfg6lZrEpfDKEY1WJxA3Bk1QwGROs0303p+tdOmw1XNtB1xLaqUkL39iAigmT\n"
+    "Yo61Zs8liM2EuLE/pDkP2QKe6xJMlXzzawWpXhaDzLhn4ugTncxbgtNMs+1b/97l\n"
+    "c6wjOy0AvzVVdAlJ2ElYGn+SNuZRkg7zJn0cTRe8yexDJtC/QV9AqURE9JnnV4ee\n"
+    "UB9XVKg+/XRjL7FQZQnmWEIuQxpMtPAlR1n6BB6T1CZGSlCBst6+eLf8ZxXhyVeE\n"
+    "Hg9j1uliutZfVS7qXMYoCAQlObgOK6nyTJccBz8NUvXt7y+CDwIDAQABo0IwQDAd\n"
+    "BgNVHQ4EFgQUU3m/WqorSs9UgOHYm8Cd8rIDZsswDgYDVR0PAQH/BAQDAgEGMA8G\n"
+    "A1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQEMBQADggIBAFzUfA3P9wF9QZllDHPF\n"
+    "Up/L+M+ZBn8b2kMVn54CVVeWFPFSPCeHlCjtHzoBN6J2/FNQwISbxmtOuowhT6KO\n"
+    "VWKR82kV2LyI48SqC/3vqOlLVSoGIG1VeCkZ7l8wXEskEVX/JJpuXior7gtNn3/3\n"
+    "ATiUFJVDBwn7YKnuHKsSjKCaXqeYalltiz8I+8jRRa8YFWSQEg9zKC7F4iRO/Fjs\n"
+    "8PRF/iKz6y+O0tlFYQXBl2+odnKPi4w2r78NBc5xjeambx9spnFixdjQg3IM8WcR\n"
+    "iQycE0xyNN+81XHfqnHd4blsjDwSXWXavVcStkNr/+XeTWYRUc+ZruwXtuhxkYze\n"
+    "Sf7dNXGiFSeUHM9h4ya7b6NnJSFd5t0dCy5oGzuCr+yDZ4XUmFF0sbmZgIn/f3gZ\n"
+    "XHlKYC6SQK5MNyosycdiyA5d9zZbyuAlJQG03RoHnHcAP9Dc1ew91Pq7P8yF1m9/\n"
+    "qS3fuQL39ZeatTXaw2ewh0qpKJ4jjv9cJ2vhsE/zB+4ALtRZh8tSQZXq9EfX7mRB\n"
+    "VXyNWQKV3WKdwrnuWih0hKWbt5DHDAff9Yk2dDLWKMGwsAvgnEzDHNb842m1R0aB\n"
+    "L6KCq9NjRHDEjf8tM7qtj3u1cIiuPhnPQCjY/MiQu12ZIvVS5ljFH4gxQ+6IHdfG\n"
+    "jjxDah2nGN59PRbxYvnKkKj9\n"
+    "-----END CERTIFICATE-----\n"
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIDQTCCAimgAwIBAgITBmyfz5m/jAo54vB4ikPmljZbyjANBgkqhkiG9w0BAQsF\n"
+    "ADA5MQswCQYDVQQGEwJVUzEPMA0GA1UEChMGQW1hem9uMRkwFwYDVQQDExBBbWF6\n"
+    "b24gUm9vdCBDQSAxMB4XDTE1MDUyNjAwMDAwMFoXDTM4MDExNzAwMDAwMFowOTEL\n"
+    "MAkGA1UEBhMCVVMxDzANBgNVBAoTBkFtYXpvbjEZMBcGA1UEAxMQQW1hem9uIFJv\n"
+    "b3QgQ0EgMTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBALJ4gHHKeNXj\n"
+    "ca9HgFB0fW7Y14h29Jlo91ghYPl0hAEvrAIthtOgQ3pOsqTQNroBvo3bSMgHFzZM\n"
+    "9O6II8c+6zf1tRn4SWiw3te5djgdYZ6k/oI2peVKVuRF4fn9tBb6dNqcmzU5L/qw\n"
+    "IFAGbHrQgLKm+a/sRxmPUDgH3KKHOVj4utWp+UhnMJbulHheb4mjUcAwhmahRWa6\n"
+    "VOujw5H5SNz/0egwLX0tdHA114gk957EWW67c4cX8jJGKLhD+rcdqsq08p8kDi1L\n"
+    "93FcXmn/6pUCyziKrlA4b9v7LWIbxcceVOF34GfID5yHI9Y/QCB/IIDEgEw+OyQm\n"
+    "jgSubJrIqg0CAwEAAaNCMEAwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMC\n"
+    "AYYwHQYDVR0OBBYEFIQYzIU07LwMlJQuCFmcx7IQTgoIMA0GCSqGSIb3DQEBCwUA\n"
+    "A4IBAQCY8jdaQZChGsV2USggNiMOruYou6r4lK5IpDB/G/wkjUu0yKGX9rbxenDI\n"
+    "U5PMCCjjmCXPI6T53iHTfIUJrU6adTrCC2qJeHZERxhlbI1Bjjt/msv0tadQ1wUs\n"
+    "N+gDS63pYaACbvXy8MWy7Vu33PqUXHeeE6V/Uq2V8viTO96LXFvKWlJbYK8U90vv\n"
+    "o/ufQJVtMVT8QtPHRh8jrdkPSHCa2XV4cdFyQzR1bldZwgJcJmApzyMZFo6IQ6XU\n"
+    "5MsI+yMRQ+hDKXJioaldXgjUkK642M4UwtBV8ob2xJNDd2ZhwLnoQdeXeGADbkpy\n"
+    "rqXRfboQnoZsG4q5WTP468SQvvG5\n"
+    "-----END CERTIFICATE-----\n"
+#endif
+    ;
 
 // The handshake needs a deeper stack than the tile worker's 8 KB (sized for plain
 // HTTP), so each https request gets this one-shot task, as the Reader does.
@@ -42986,6 +43478,22 @@ static bool loadPmTilesTile(uint8_t z, int32_t x, int32_t y,
 // 0x47 (PNG) is auto-routed to SJPG or lv_png respectively. So this
 // function just reads bytes — decode happens later in
 // decodeJpegToRgb565 (which is a misnomer now; it handles both).
+#if CAP_MICROSD
+// The SD layouts a tile can be in, in the order they were always tried: /MAPS and
+// /maps osm packs (png, PNG), a PNG pack in /tiles, then the writable .jpg cache
+// (index 6, `jpg_path`). Each miss is a FAT lookup over SPI, and a card holding only
+// the .jpg cache paid six of them per tile before its hit (#108), so the layout the
+// last tile came from is tried first.
+static uint8_t s_sd_tile_layout = 0;
+static const uint8_t kSdTileLayouts = 7;
+static void sdTileCandidate(uint8_t i, char* out, size_t cap, uint8_t z, long x, long y, const char* jpg_path) {
+  static const char* const kRoots[2] = { "/MAPS", "/maps" };
+  static const char* const kExt[2]   = { "png", "PNG" };
+  if (i < 4)       snprintf(out, cap, "%s/osm/%u/%ld/%ld.%s", kRoots[i >> 1], (unsigned)z, x, y, kExt[i & 1]);
+  else if (i < 6)  snprintf(out, cap, "/tiles/%u/%ld/%ld.%s", (unsigned)z, x, y, kExt[i & 1]);
+  else             snprintf(out, cap, "%s", jpg_path);
+}
+#endif
 static bool loadTileJpeg(uint8_t z, int32_t x, int32_t y,
                          uint8_t** out_data, size_t* out_len,
                          bool* out_repairable_cache) {
@@ -43032,35 +43540,15 @@ static bool loadTileJpeg(uint8_t z, int32_t x, int32_t y,
     // difference rather than a wrong path.
     //
     // Ask for both spellings, upper first since that is the one we create.
+    // All of them, upper-case directory first since that is the one we create (#286),
+    // the last layout that answered first (#108).
     File fsd;
-    static const char* const kMapRoots[2] = { "/MAPS", "/maps" };
-    static const char* const kPngExt[2]   = { "png", "PNG" };
-    for (int r = 0; r < 2 && !fsd; ++r) {
-      for (int e = 0; e < 2 && !fsd; ++e) {
-        snprintf(ppath, sizeof(ppath), "%s/osm/%u/%ld/%ld.%s",
-                 kMapRoots[r], (unsigned)z, (long)x, (long)y, kPngExt[e]);
-        fsd = map_sd->open(ppath, FILE_READ);
-      }
-    }
-    // Plain /tiles/<z>/<x>/<y>.{png,PNG} — a PNG pack dropped straight into /tiles/
-    // (OSM's native format), not the /maps/osm layout. Decoded via lodepng like the
-    // /maps/osm PNGs above; the .jpg fallback below covers JPEG /tiles/ packs.
-    if (!fsd) {
-      snprintf(ppath, sizeof(ppath), "/tiles/%u/%ld/%ld.png", (unsigned)z, (long)x, (long)y);
-      fsd = map_sd->open(ppath, FILE_READ);
-    }
-    if (!fsd) {
-      snprintf(ppath, sizeof(ppath), "/tiles/%u/%ld/%ld.PNG", (unsigned)z, (long)x, (long)y);
-      fsd = map_sd->open(ppath, FILE_READ);
-    }
-    // /tiles/<z>/<x>/<y>.jpg is the WRITABLE download cache (where the fetcher
-    // merges Wi-Fi tiles into the library), not a read-only pack — track that so
-    // a corrupt one can be dropped and re-fetched below. The /maps/osm and PNG
-    // legs above are user-supplied packs and must never be removed.
     bool sd_writable_cache = false;
-    if (!fsd) {
-      fsd = map_sd->open(path, FILE_READ);
-      sd_writable_cache = (bool)fsd;
+    for (uint8_t k = 0; k < kSdTileLayouts && !fsd; ++k) {
+      const uint8_t i = (k == 0) ? s_sd_tile_layout : (uint8_t)(k <= s_sd_tile_layout ? k - 1 : k);
+      sdTileCandidate(i, ppath, sizeof ppath, z, (long)x, (long)y, path);
+      fsd = map_sd->open(ppath, FILE_READ);
+      if (fsd) { s_sd_tile_layout = i; sd_writable_cache = (i == 6); }
     }
     if (!fsd) { mapSdReadFailed(); return false; }   // missing tile (cheap, silent) vs dead card (stamp + short-circuit)
     const size_t szsd = fsd.size();
@@ -43324,22 +43812,15 @@ static bool tileExistsAt(uint8_t z, long x, long y) {
 #if CAP_MAP_PMTILES
     if (pmTilesHasTile(z, static_cast<int32_t>(x), static_cast<int32_t>(y))) return true;
 #endif
-    char p[56];
-    // Both directory spellings, upper first: our own card bootstrap creates "/MAPS"
-    // while this only ever probed "/maps" (#286). Must stay in step with the loader in
-    // tileFromSd(), or zoom levels would advertise as reachable and then not draw.
-    for (const char* root : { "/MAPS", "/maps" }) {
-      for (const char* ext : { "png", "PNG" }) {
-        snprintf(p, sizeof p, "%s/osm/%u/%ld/%ld.%s", root, (unsigned)z, x, y, ext);
-        if (map_sd->exists(p)) return true;
-      }
+    char p[56], jp[48];
+    // Same layouts and order as the loader (sdTileCandidate), or zoom levels would
+    // advertise as reachable and then not draw (#286), last answering layout first (#108).
+    snprintf(jp, sizeof jp, "/tiles/%u/%ld/%ld.jpg", (unsigned)z, x, y);
+    for (uint8_t k = 0; k < kSdTileLayouts; ++k) {
+      const uint8_t i = (k == 0) ? s_sd_tile_layout : (uint8_t)(k <= s_sd_tile_layout ? k - 1 : k);
+      sdTileCandidate(i, p, sizeof p, z, x, y, jp);
+      if (map_sd->exists(p)) { s_sd_tile_layout = i; return true; }
     }
-    snprintf(p, sizeof p, "/tiles/%u/%ld/%ld.png", (unsigned)z, x, y);      // PNG pack in /tiles/
-    if (map_sd->exists(p)) return true;
-    snprintf(p, sizeof p, "/tiles/%u/%ld/%ld.PNG", (unsigned)z, x, y);
-    if (map_sd->exists(p)) return true;
-    snprintf(p, sizeof p, "/tiles/%u/%ld/%ld.jpg", (unsigned)z, x, y);
-    if (map_sd->exists(p)) return true;
     mapSdReadFailed();   // all sources missing: either past the pack edge or the card died
     return false;
   }
@@ -43966,7 +44447,7 @@ struct MapMarker {
 // rate they happened to redraw. A view owns a small pool of its own instead,
 // capped at kAppMapTilesMax so the cost is bounded and predictable: 128 KB per
 // tile, exactly like the map tab, and freed the moment the view is collected.
-static const int    kAppMapTilesMax  = 4;
+static const int    kAppMapTilesMax  = 6;   // beta_117: 6 (was 4), so a wide, short view (3 x 2 tiles) has no gap
 static const size_t kAppMapTileBytes = 256u * 256u * sizeof(lv_color_t);
 
 struct AppMapTile {
@@ -43987,7 +44468,14 @@ struct AppMapView {
   uint8_t   zoom = 13;
   int       placed = 0;         // tiles actually drawn at the last render
   AppMapTile pool[kAppMapTilesMax];
+  // Markers that carry an app id, for map:hit() (beta_117): where they were drawn.
+  struct Mark { int16_t x, y; uint8_t r; int32_t id; };
+  static const int kMarksMax = 160;
+  Mark      marks[kMarksMax];
+  int       n_marks = 0;
+  int       n_ovl = 0;          // overlay objects drawn since the last clear (capped)
 };
+static const int kAppMapOvlMax = 400;   // an app drawing in a loop must not exhaust LVGL's heap
 
 static void appMapFreeTile(AppMapTile& t) {
   if (t.img) { lv_obj_del(t.img); t.img = nullptr; }
@@ -44011,6 +44499,9 @@ void* luaHostMapCreate(int x, int y, int w, int h) {
   lv_obj_set_style_bg_opa(v->cont, LV_OPA_COVER, LV_PART_MAIN);
   lv_obj_clear_flag(v->cont, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(v->cont, LV_OBJ_FLAG_CLICKABLE);
+  // Presses on the map still reach the app's on_tap and on_input (beta_117): the page
+  // body listens for them, and a clickable view would otherwise keep them to itself.
+  lv_obj_add_flag(v->cont, LV_OBJ_FLAG_EVENT_BUBBLE);
   // Two layers so overlays can never be painted over by a tile that happens to
   // be created later -- the exact bug the map tab fixes with move_background.
   v->tiles = lv_obj_create(v->cont);
@@ -44018,11 +44509,13 @@ void* luaHostMapCreate(int x, int y, int w, int h) {
   lv_obj_set_pos(v->tiles, 0, 0);
   lv_obj_set_size(v->tiles, (lv_coord_t)w, (lv_coord_t)h);
   lv_obj_clear_flag(v->tiles, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_clear_flag(v->tiles, LV_OBJ_FLAG_CLICKABLE);   // presses go to the view (and bubble on)
   v->ovl = lv_obj_create(v->cont);
   lv_obj_remove_style_all(v->ovl);
   lv_obj_set_pos(v->ovl, 0, 0);
   lv_obj_set_size(v->ovl, (lv_coord_t)w, (lv_coord_t)h);
   lv_obj_clear_flag(v->ovl, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_clear_flag(v->ovl, LV_OBJ_FLAG_CLICKABLE);
   return v;
 }
 
@@ -44072,11 +44565,12 @@ void luaHostMapToLatLon(void* vp, int px, int py, double* lat, double* lon) {
 void luaHostMapClearOverlay(void* vp) {
   AppMapView* v = (AppMapView*)vp;
   if (v && v->ovl) lv_obj_clean(v->ovl);
+  if (v) { v->n_marks = 0; v->n_ovl = 0; }
 }
 
-int luaHostMapMarker(void* vp, double lat, double lon, uint32_t color, int size) {
+int luaHostMapMarker(void* vp, double lat, double lon, uint32_t color, int size, int32_t id) {
   AppMapView* v = (AppMapView*)vp;
-  if (!v || !v->ovl) return 0;
+  if (!v || !v->ovl || v->n_ovl >= kAppMapOvlMax) return 0;
   int px, py;
   luaHostMapToScreen(vp, lat, lon, &px, &py);
   if (size < 3) size = 3;
@@ -44094,28 +44588,56 @@ int luaHostMapMarker(void* vp, double lat, double lon, uint32_t color, int size)
   lv_obj_set_style_border_width(d, 1, LV_PART_MAIN);
   lv_obj_set_style_border_color(d, lv_color_hex(0x0E1216), LV_PART_MAIN);
   lv_obj_clear_flag(d, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_clear_flag(d, LV_OBJ_FLAG_CLICKABLE);
+  v->n_ovl++;
+  if (id && v->n_marks < AppMapView::kMarksMax)
+    v->marks[v->n_marks++] = { (int16_t)px, (int16_t)py, (uint8_t)(size / 2), id };
   return 1;
 }
 
-int luaHostMapLine(void* vp, double la1, double lo1, double la2, double lo2,
-                   uint32_t color, int width) {
+// map:hit(x, y [, radius]) -> the id of the marker drawn nearest (x, y) within radius
+// pixels (default 14), or nil. Coordinates are view-local.
+int luaHostMapHit(void* vp, int x, int y, int radius, int32_t* id) {
   AppMapView* v = (AppMapView*)vp;
-  if (!v || !v->ovl) return 0;
-  int x1, y1, x2, y2;
-  luaHostMapToScreen(vp, la1, lo1, &x1, &y1);
-  luaHostMapToScreen(vp, la2, lo2, &x2, &y2);
-  // Both ends off the same side means the segment cannot cross the view.
-  if ((x1 < 0 && x2 < 0) || (y1 < 0 && y2 < 0) ||
-      (x1 > v->w && x2 > v->w) || (y1 > v->h && y2 > v->h)) return 0;
+  if (!v) return 0;
+  int best = -1; long best_d = 0;
+  for (int i = 0; i < v->n_marks; i++) {
+    const long dx = v->marks[i].x - x, dy = v->marks[i].y - y;
+    const long rr = (long)(radius + v->marks[i].r);
+    const long d = dx * dx + dy * dy;
+    if (d <= rr * rr && (best < 0 || d < best_d)) { best = i; best_d = d; }
+  }
+  if (best < 0) return 0;
+  *id = v->marks[best].id;
+  return 1;
+}
+
+// One lv_line through n points (beta_117: routes, tracks). Points far off the view
+// are clamped to a box around it, so they stay inside lv_coord_t and keep their
+// direction; a run wholly off one side is skipped. opa < 255 draws it see-through,
+// the way an app marks an uncertain hop (LVGL 8 draws no dashes on a diagonal).
+static int appMapLineObj(AppMapView* v, const int* xs, const int* ys, int n,
+                         uint32_t color, int width, uint8_t opa) {
+  if (n < 2 || v->n_ovl >= kAppMapOvlMax) return 0;
+  bool all_l = true, all_r = true, all_t = true, all_b = true;
+  for (int i = 0; i < n; i++) {
+    all_l &= xs[i] < 0; all_r &= xs[i] > v->w; all_t &= ys[i] < 0; all_b &= ys[i] > v->h;
+  }
+  if (all_l || all_r || all_t || all_b) return 0;
   // LVGL does not copy a line's point array, so it has to outlive the object.
   // Attaching it as the object's user_data and freeing it on DELETE keeps the
   // lifetime tied to the widget instead of to a fixed slot table.
-  lv_point_t* pts = (lv_point_t*)lv_mem_alloc(sizeof(lv_point_t) * 2);
+  lv_point_t* pts = (lv_point_t*)lv_mem_alloc(sizeof(lv_point_t) * n);
   if (!pts) return 0;
-  pts[0].x = (lv_coord_t)x1; pts[0].y = (lv_coord_t)y1;
-  pts[1].x = (lv_coord_t)x2; pts[1].y = (lv_coord_t)y2;
+  const int lim = 4 * (v->w > v->h ? v->w : v->h) + 64;
+  for (int i = 0; i < n; i++) {
+    int x = xs[i], y = ys[i];
+    if (x < -lim) x = -lim; else if (x > lim) x = lim;
+    if (y < -lim) y = -lim; else if (y > lim) y = lim;
+    pts[i].x = (lv_coord_t)x; pts[i].y = (lv_coord_t)y;
+  }
   lv_obj_t* ln = lv_line_create(v->ovl);
-  lv_line_set_points(ln, pts, 2);
+  lv_line_set_points(ln, pts, (uint16_t)n);
   lv_obj_set_user_data(ln, pts);
   lv_obj_add_event_cb(ln, [](lv_event_t* e) {
     void* p = lv_obj_get_user_data(lv_event_get_target(e));
@@ -44123,8 +44645,58 @@ int luaHostMapLine(void* vp, double la1, double lo1, double la2, double lo2,
   }, LV_EVENT_DELETE, nullptr);
   lv_obj_set_style_line_color(ln, lv_color_hex(color), LV_PART_MAIN);
   lv_obj_set_style_line_width(ln, width < 1 ? 1 : (width > 8 ? 8 : width), LV_PART_MAIN);
-  lv_obj_set_style_line_opa(ln, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_set_style_line_opa(ln, opa, LV_PART_MAIN);
+  lv_obj_set_style_line_rounded(ln, true, LV_PART_MAIN);
+  lv_obj_clear_flag(ln, LV_OBJ_FLAG_CLICKABLE);
+  v->n_ovl++;
   return 1;
+}
+
+int luaHostMapPolyline(void* vp, const double* lat, const double* lon, int n,
+                       uint32_t color, int width, uint8_t opa) {
+  AppMapView* v = (AppMapView*)vp;
+  if (!v || !v->ovl || n < 2) return 0;
+  if (n > 256) n = 256;
+  int* xs = (int*)lv_mem_alloc(sizeof(int) * 2 * n);
+  if (!xs) return 0;
+  int* ys = xs + n;
+  for (int i = 0; i < n; i++) luaHostMapToScreen(vp, lat[i], lon[i], &xs[i], &ys[i]);
+  const int r = appMapLineObj(v, xs, ys, n, color, width, opa);
+  lv_mem_free(xs);
+  return r;
+}
+
+// map:label(lat, lon, text [, color]): a short text tag beside a point.
+int luaHostMapLabel(void* vp, double lat, double lon, const char* text, uint32_t color) {
+  AppMapView* v = (AppMapView*)vp;
+  if (!v || !v->ovl || !text || !text[0] || v->n_ovl >= kAppMapOvlMax) return 0;
+  int px, py;
+  luaHostMapToScreen(vp, lat, lon, &px, &py);
+  if (px < -40 || py < -20 || px > v->w + 40 || py > v->h + 20) return 0;
+  lv_obj_t* l = lv_label_create(v->ovl);
+  lv_label_set_text(l, text);
+  lv_label_set_long_mode(l, LV_LABEL_LONG_CLIP);
+  lv_obj_set_style_max_width(l, 120, LV_PART_MAIN);
+  lv_obj_set_style_text_font(l, &g_font_12, LV_PART_MAIN);
+  lv_obj_set_style_text_color(l, lv_color_hex(color), LV_PART_MAIN);
+  lv_obj_set_style_bg_color(l, lv_color_hex(0x0E1216), LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(l, LV_OPA_70, LV_PART_MAIN);
+  lv_obj_set_style_pad_hor(l, 3, LV_PART_MAIN);
+  lv_obj_set_style_radius(l, 3, LV_PART_MAIN);
+  lv_obj_set_pos(l, (lv_coord_t)(px + 6), (lv_coord_t)(py - 7));
+  lv_obj_clear_flag(l, LV_OBJ_FLAG_CLICKABLE);
+  v->n_ovl++;
+  return 1;
+}
+
+int luaHostMapLine(void* vp, double la1, double lo1, double la2, double lo2,
+                   uint32_t color, int width, uint8_t opa) {
+  AppMapView* v = (AppMapView*)vp;
+  if (!v || !v->ovl) return 0;
+  int xs[2], ys[2];
+  luaHostMapToScreen(vp, la1, lo1, &xs[0], &ys[0]);
+  luaHostMapToScreen(vp, la2, lo2, &xs[1], &ys[1]);
+  return appMapLineObj(v, xs, ys, 2, color, width, opa);
 }
 
 // Render the tiles covering the view. Same slot-reuse idea as the map tab: a
@@ -44319,7 +44891,10 @@ static void applyMapTextVis() {
 // STAR mode (our own sent floods) links each repeater that echoed us back to
 // "me". All overlay widgets live on the map pan layer and are freed by
 // freeMapMarkers() at the start of the next render.
-struct RouteNode { double lat, lon; bool has_pos; char tag[6]; char name[36]; char id[9]; };
+// has_snr (beta_117, a trace shown on the map): snr_out is how this node heard the trace
+// from the node before it, snr_back how that node heard this one on the way back (dB x 4).
+struct RouteNode { double lat, lon; bool has_pos; char tag[6]; char name[36]; char id[9];
+                   bool has_snr; int8_t snr_out, snr_back; };
 static constexpr int k_route_max = 22;   // 21 hops (a full path of 3-byte hashes) + this node
 static RouteNode*  s_route = (RouteNode*)psAlloc(sizeof(RouteNode) * k_route_max);   // PSRAM (0.7 KB off internal .bss)
 static int         s_route_n      = 0;       // nodes captured
@@ -45194,7 +45769,14 @@ static void drawRouteOverlay(lv_obj_t* parent, double cwx, double cwy) {
     lv_obj_t* ln = lv_line_create(parent);
     lv_line_set_points(ln, s_route_seg_pts[seg], 2);
     lv_obj_set_style_line_width(ln, 5, LV_PART_MAIN);
-    lv_obj_set_style_line_color(ln, lv_color_hex(0xFFC233), LV_PART_MAIN);
+    // A traced link takes the colour of its weaker direction: green from 0 dB up,
+    // amber to -5 dB, red below (LoRa still decodes there, with little margin).
+    uint32_t seg_col = 0xFFC233;
+    if (s_route[b].has_snr) {
+      const int w = s_route[b].snr_out < s_route[b].snr_back ? s_route[b].snr_out : s_route[b].snr_back;
+      seg_col = w >= 0 ? 0x3DD68C : (w >= -20 ? 0xFFC233 : 0xFF5A5A);
+    }
+    lv_obj_set_style_line_color(ln, lv_color_hex(seg_col), LV_PART_MAIN);
     lv_obj_set_style_line_opa(ln, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_line_rounded(ln, true, LV_PART_MAIN);
     lv_obj_clear_flag(ln, LV_OBJ_FLAG_CLICKABLE);
@@ -45332,6 +45914,7 @@ static void routeFillId(RouteNode& nd, const uint8_t* hash, uint8_t hsz) {
 // Build s_route[] from a message's repeater hops. Returns how many nodes have a
 // known position (the button is only offered when >= 2).
 static int buildRouteFromMessage(const UITask::UIMessage& m) {
+  if (s_route) memset(s_route, 0, sizeof(RouteNode) * k_route_max);
   s_route_n = 0;
   s_route_mode = 0;
   const double self_lat = g_lv.task ? g_lv.task->getNodeLat() : 0.0;
@@ -45401,12 +45984,58 @@ static int buildRouteFromMessage(const UITask::UIMessage& m) {
   return plottable;
 }
 
+// Build s_route[] from the trace that just came back (beta_117): this node, then the
+// route out as far as its target, each hop with the SNR both ways. The trace went
+// out along route[0..k] and came back along route[k-1..0]; snr[i] is how route[i]
+// heard it, and `ours` how we heard the last forwarder. Returns the nodes with a
+// position (the map is offered from 2).
+static int buildRouteFromTrace(int8_t their, int8_t ours, uint8_t extra_n, const int8_t* extra) {
+  if (!s_route) return 0;
+  memset(s_route, 0, sizeof(RouteNode) * k_route_max);
+  s_route_n = 0;
+  s_route_mode = 0;
+  const uint8_t* r = nullptr; uint8_t hsz = 1;
+  const uint8_t bytes = the_mesh.uiLastTraceRoute(&r, &hsz);
+  const int total = hsz ? bytes / hsz : 0;
+  if (total < 1) return 0;
+  const int k = total / 2;                       // the target: out along 0..k, back along k-1..0
+  auto S = [&](int i) -> int8_t { return i == 0 ? their : ((i - 1) < extra_n && extra ? extra[i - 1] : (int8_t)-128); };
+  const double self_lat = g_lv.task ? g_lv.task->getNodeLat() : 0.0;
+  const double self_lon = g_lv.task ? g_lv.task->getNodeLon() : 0.0;
+  if (self_lat != 0.0 || self_lon != 0.0) {
+    RouteNode& me = s_route[s_route_n++];
+    me.has_pos = true; me.lat = self_lat; me.lon = self_lon;
+    strncpy(me.tag, "ME", sizeof me.tag - 1);
+    strncpy(me.name, "You", sizeof me.name - 1);
+  }
+  for (int i = 0; i <= k && s_route_n < k_route_max; ++i) {
+    RouteNode& nd = s_route[s_route_n++];
+    double lat = 0, lon = 0;
+    nd.has_pos = the_mesh.uiHopPos(r + i * hsz, hsz, &lat, &lon);
+    nd.lat = lat; nd.lon = lon;
+    snprintf(nd.tag, sizeof nd.tag, "%d", i + 1);
+    routeFillId(nd, r + i * hsz, hsz);
+    nd.has_snr = true;
+    nd.snr_out = S(i);
+    nd.snr_back = i == 0 ? ours : S(2 * k - i + 1);
+  }
+  int plottable = 0;
+  for (int i = 0; i < s_route_n; ++i) if (s_route[i].has_pos) ++plottable;
+  return plottable;
+}
+
 // ---- Route-replay HUD: a top banner with the current hop's repeater name +
 // identifier, and a replay button to re-run the reveal animation. ----
 static void routeBannerText(int i, char* buf, size_t n) {
   if (!buf || !n) return;
   if (i < 0 || i >= s_route_n) { buf[0] = '\0'; return; }
   const RouteNode& nd = s_route[i];
+  if (nd.has_snr) {   // a traced hop: both directions of the link that reaches it
+    const char* who = nd.name[0] ? nd.name : (nd.id[0] ? nd.id : nd.tag);
+    snprintf(buf, n, "%s  \xE2\x86\x91%+.1f \xE2\x86\x93%+.1f dB", who,
+             (double)nd.snr_out / 4.0, (double)nd.snr_back / 4.0);
+    return;
+  }
   if (nd.name[0] && nd.id[0])  snprintf(buf, n, "%s  \xC2\xB7  %s", nd.name, nd.id);  // name · identifier
   else if (nd.name[0])         snprintf(buf, n, "%s", nd.name);                       // e.g. "You"
   else if (nd.id[0])           snprintf(buf, n, "Repeater %s", nd.id);                // unknown name -> hash only
@@ -48778,6 +49407,12 @@ static void crashDumpCheck() {
 // file is now the durable copy) and clears s_crash_dump_size. False on any failure
 // (dump left intact so it can be retried).
 static bool crashDumpExport(char* out_path, size_t out_cap) {
+#if defined(HAS_TANMATSU)
+  // No coredump partition (the stubs above always fail), so nothing ever reaches this:
+  // compiled out for the AppFS size ceiling.
+  (void)out_path; (void)out_cap;
+  return false;
+#else
   if (s_crash_dump_size == 0) return false;
   const esp_partition_t* part = esp_partition_find_first(
       ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, nullptr);
@@ -48787,7 +49422,10 @@ static bool crashDumpExport(char* out_path, size_t out_cap) {
 
   bool used_sd = false;
   fs::FS* dst = nullptr;
-  const char* path = "/wadamesh-crash.elf";
+  // .gz because GitHub refuses .elf attachments (#99): a real gzip file of stored
+  // (uncompressed) deflate blocks, so `gunzip` gives back the ELF and no compressor
+  // is linked in. CRC-32 from the chip ROM (zlib-compatible).
+  const char* path = "/wadamesh-crash.elf.gz";
 #if CAP_SD || defined(TLORA_PAGER)
   if (fmSdTryMount()) { dst = &SD; used_sd = true; }
 #elif defined(HAS_TANMATSU) || defined(HAS_TDISPLAY_P4) || defined(HAS_CROWPANEL_P4_101)
@@ -48808,10 +49446,24 @@ static bool crashDumpExport(char* out_path, size_t out_cap) {
   uint8_t* buf = (uint8_t*)heap_caps_malloc(4096, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
   if (!buf) { f.close(); return false; }
   bool ok = true; size_t off = 0;
-  while (off < size) {
+  static const uint8_t kGzHead[10] = { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3 };   // deflate, no name, Unix
+  if (f.write(kGzHead, sizeof kGzHead) != sizeof kGzHead) ok = false;
+  uint32_t crc = 0;
+  while (ok && off < size) {
     size_t n = (size - off > 4096) ? 4096 : (size - off);
-    if (esp_partition_read(part, off, buf, n) != ESP_OK || f.write(buf, n) != n) { ok = false; break; }
+    if (esp_partition_read(part, off, buf, n) != ESP_OK) { ok = false; break; }
+    const uint8_t blk[5] = { (uint8_t)(off + n >= size ? 1 : 0),   // BFINAL on the last, BTYPE 00 = stored
+                             (uint8_t)(n & 0xFF), (uint8_t)(n >> 8),
+                             (uint8_t)(~n & 0xFF), (uint8_t)((~n >> 8) & 0xFF) };
+    if (f.write(blk, 5) != 5 || f.write(buf, n) != n) { ok = false; break; }
+    crc = esp_rom_crc32_le(crc, buf, (uint32_t)n);
     off += n;
+  }
+  if (ok) {
+    const uint32_t isz = (uint32_t)size;
+    const uint8_t tail[8] = { (uint8_t)crc, (uint8_t)(crc >> 8), (uint8_t)(crc >> 16), (uint8_t)(crc >> 24),
+                              (uint8_t)isz, (uint8_t)(isz >> 8), (uint8_t)(isz >> 16), (uint8_t)(isz >> 24) };
+    if (f.write(tail, 8) != 8) ok = false;
   }
   heap_caps_free(buf);
   f.close();
@@ -48835,6 +49487,7 @@ static bool crashDumpExport(char* out_path, size_t out_cap) {
   s_crash_dump_size = 0;
   snprintf(out_path, out_cap, "%s%s", used_sd ? "SD " : "Internal ", path);
   return true;
+#endif
 }
 
 static void crashDumpExportCb(lv_event_t* e) {
@@ -50429,7 +51082,13 @@ static void traceResultBackdropCb(lv_event_t* e) {
   if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
   closeTraceResultPopup();
 }
-static void openTraceResultPopup(const char* title, const char* body) {
+static void startRouteReplay();   // fwd: the map side of a trace result (beta_117)
+static void traceResultMapCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  closeTraceResultPopup();
+  startRouteReplay();
+}
+static void openTraceResultPopup(const char* title, const char* body, bool map_btn = false) {
   closeTraceResultPopup();
   lv_coord_t sw = lv_disp_get_hor_res(nullptr);
   lv_coord_t sh = lv_disp_get_ver_res(nullptr);
@@ -50480,6 +51139,20 @@ static void openTraceResultPopup(const char* title, const char* body) {
   lv_obj_add_flag(lbl, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_add_event_cb(lbl, copyLabelLongPressCb, LV_EVENT_LONG_PRESSED,
                       const_cast<char*>("info"));
+  if (map_btn) {   // the hops with a known position, on the map, each link coloured by its SNR
+    lv_obj_update_layout(lbl);
+    lv_obj_t* b = lv_btn_create(card);
+    lv_obj_set_size(b, card_w - 20, PSC(32));
+    lv_obj_set_pos(b, 0, PSC(32) + lv_obj_get_height(lbl) + PSC(8));
+    lv_obj_set_style_radius(b, 8, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(b, lv_color_hex(COLOR_ACCENT), LV_PART_MAIN);
+    lv_obj_add_event_cb(b, traceResultMapCb, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t* bl = lv_label_create(b);
+    useChainedFont(bl);
+    lv_label_set_text(bl, TR("Show on map"));
+    lv_obj_set_style_text_color(bl, lv_color_hex(COLOR_ON_ACCENT), LV_PART_MAIN);
+    lv_obj_center(bl);
+  }
 }
 
 static void msgMenuCopyCb(lv_event_t* e) {
@@ -50553,6 +51226,39 @@ static void msgInfoBackdropCb(lv_event_t* e) {
   closeMsgInfoPopup();
 }
 
+// A channel post's sender is only a name on the wire. When exactly one node in the
+// Discovered list (heard advertising, not a contact yet) is a companion of that name,
+// the message menu offers to add it. Two of the same name: no guess.
+static int s_msg_menu_disc = -1;
+static int discoveredBySenderName(const char* name) {
+  if (!s_discovered || !name || !name[0]) return -1;
+  int hit = -1;
+  for (int i = 0; i < DISCOVERED_MAX; ++i) {
+    const LvDiscoveredEntry& d = s_discovered[i];
+    if (!d.used || d.in_contacts || d.ci.type != ADV_TYPE_CHAT || strcmp(d.ci.name, name) != 0) continue;
+    if (hit >= 0) return -1;
+    hit = i;
+  }
+  if (hit >= 0 && the_mesh.lookupContactByPubKey(s_discovered[hit].ci.id.pub_key, PUB_KEY_SIZE)) return -1;
+  return hit;
+}
+static void closeMsgActionMenu();
+static void msgMenuAddSenderCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  const int i = s_msg_menu_disc;
+  closeMsgActionMenu();
+  if (!s_discovered || i < 0 || i >= DISCOVERED_MAX || !s_discovered[i].used || s_discovered[i].in_contacts) return;
+  if (the_mesh.getNumContacts() >= MAX_CONTACTS) { if (g_lv.task) g_lv.task->showAlert(TR("Contacts full"), 1400); return; }
+  if (the_mesh.addContact(s_discovered[i].ci)) {   // the Discovered list's own "Add" path
+    the_mesh.uiPersistContacts();
+    s_discovered[i].in_contacts = true;
+    markDiscoveredDirty();
+    refreshContactsList();
+    if (g_lv.task) g_lv.task->showAlert(TR("Contact added"), 1200);
+  } else if (g_lv.task) {
+    g_lv.task->showAlert(TR("Could not add contact"), 1400);
+  }
+}
 static void msgMenuBlockCb(lv_event_t* e) {
   if (lv_event_get_code(e) != LV_EVENT_CLICKED || !g_lv.task) return;
   const bool ok = g_lv.task->ignoreSenderInActiveThread(s_msg_menu_sender);
@@ -50704,6 +51410,8 @@ static void openMessageActionMenu(int msg_idx) {
   const bool can_channel = messageMenuLinkCount(s_msg_menu_text, CHAT_LINK_HASHTAG) > 0;
   const bool can_map = messageMenuLinkCount(s_msg_menu_text, CHAT_LINK_COORD) > 0;
   const bool can_contact = CAP_CHAT_CONTACT_CARDS && messageMenuLinkCount(s_msg_menu_text, CHAT_LINK_CONTACT) > 0;
+  s_msg_menu_disc = (m.channel && !m.outgoing) ? discoveredBySenderName(m.sender) : -1;
+  const bool can_add_sender = s_msg_menu_disc >= 0;
 
   const bool fixed = fixedNavigationEnabled();
   lv_coord_t sw = lv_disp_get_hor_res(nullptr);
@@ -50751,7 +51459,7 @@ static void openMessageActionMenu(int msg_idx) {
   const int hdr_h = fixed ? 28 : normal_hdr_h;
   const int pad = fixed ? 8 : normal_pad;
   const int gap = fixed ? 6 : normal_gap;
-  const int nbtn   = (can_ack ? 1 : 0) + (can_mention ? 1 : 0) + (can_web ? 1 : 0) + (can_channel ? 1 : 0) + (can_map ? 1 : 0) + (can_contact ? 1 : 0) + 3 /*Copy+Info+Delete*/ + (can_block ? 1 : 0) + (can_resend ? 1 : 0);
+  const int nbtn   = (can_ack ? 1 : 0) + (can_mention ? 1 : 0) + (can_web ? 1 : 0) + (can_channel ? 1 : 0) + (can_map ? 1 : 0) + (can_contact ? 1 : 0) + (can_add_sender ? 1 : 0) + 3 /*Copy+Info+Delete*/ + (can_block ? 1 : 0) + (can_resend ? 1 : 0);
   const int nrows  = (nbtn + 1) / 2;
   const int frame = 2 * pad + (fixed ? 2 : 0);
   int card_h = hdr_h + nrows * btn_h + (nrows - 1) * gap + frame;
@@ -50837,6 +51545,7 @@ static void openMessageActionMenu(int msg_idx) {
   if (can_web) mk_link_btn(LV_SYMBOL_WIFI, TR("Web"), CHAT_LINK_URL);
   if (can_channel) mk_link_btn("#", TR("Channel"), CHAT_LINK_HASHTAG);
   if (can_contact) mk_link_btn(LV_SYMBOL_PLUS, TR("Contact"), CHAT_LINK_CONTACT);
+  if (can_add_sender) mk_btn(LV_SYMBOL_PLUS, TR(LV_SYMBOL_PLUS "  Add contact"), msgMenuAddSenderCb);
   mk_btn(LV_SYMBOL_LIST, TR(LV_SYMBOL_LIST "  Info"), msgMenuInfoCb);
   if (can_block)  mk_btn(LV_SYMBOL_CLOSE, TR(LV_SYMBOL_CLOSE "  Block"), msgMenuBlockCb);
   if (can_resend) mk_btn(LV_SYMBOL_REFRESH, TR(LV_SYMBOL_REFRESH "  Resend"), msgMenuResendCb);
@@ -51082,6 +51791,39 @@ static void openMessageInfoPopup(int msg_idx) {
         }
       }
     }
+#if CAP_RX_ALT_PATHS
+    // #1042: the other paths this message arrived by, as copies kept coming in.
+    const uint8_t alt_n = m.rx_fp ? the_mesh.uiRxAltCount(m.rx_fp) : 0;
+    if (alt_n > 1) {
+      blen += snprintf(body + blen, kBodyCap - blen, "\n%s", TR("Also heard via"));
+      for (uint8_t a = 1; a < alt_n; ++a) {
+        if (blen >= (int)kBodyCap - 256) break;
+        uint8_t ap[24], ahops = 0, ahsz = 1; int8_t asnr = 0;
+        const uint8_t an = the_mesh.uiRxAlt(m.rx_fp, a, ap, sizeof ap, &ahops, &ahsz, &asnr);
+        if (!an) continue;
+        blen += snprintf(body + blen, kBodyCap - blen, "\n %u. %u %s, %.1f dB", (unsigned)a,
+                         (unsigned)ahops, ahops == 1 ? TR("hop") : TR("hops"), (double)asnr / 4.0);
+        if (an == 0xFF) continue;
+        int off = 0;
+        for (uint8_t h = 0; h < ahops && off + (int)ahsz <= (int)an; ++h, off += ahsz) {
+          if (blen >= (int)kBodyCap - 128) break;
+          char hashstr[9] = {0};
+          for (uint8_t b = 0; b < ahsz && b < 4; ++b)
+            snprintf(hashstr + b * 2, sizeof(hashstr) - b * 2, "%02X", ap[off + b]);
+          char nm[33];
+          blen += snprintf(body + blen, kBodyCap - blen, "\n    ");
+          if (the_mesh.uiHopName(&ap[off], ahsz, nm, sizeof(nm))) {
+            char nm_c[33], words[48];
+            copyUtf8ReplacingMissingGlyphs(nullptr, nm_c, sizeof nm_c, nm);
+            snprintf(words, sizeof words, "%s %s", hashstr, nm_c);
+            blen = recolorWords(body, blen, (int)kBodyCap, nodeSigColorHex(nm), words, &g_font_12, card_w - 28);
+          } else {
+            blen = recolorWords(body, blen, (int)kBodyCap, nodeSigColorHex(hashstr), hashstr, &g_font_12, card_w - 28);
+          }
+        }
+      }
+    }
+#endif
   } else if (!m.outgoing) {
     blen += snprintf(body + blen, kBodyCap - blen,
                      "\nPath   \xe2\x80\x94"
@@ -63912,6 +64654,7 @@ static void closeControlCenter() {
 #endif
   s_cc_gps_label = nullptr;
   s_cc_clock_label = nullptr;
+  s_cc_batt_label = nullptr;
   s_cc_date_label = nullptr;
 #if defined(HAS_EXPANSION_KIT)
   s_cc_env_label = nullptr;
@@ -64237,6 +64980,21 @@ static void powerOffNow() {
   gpio_hold_en((gpio_num_t)PIN_TFT_LEDA_CTL);
   gpio_deep_sleep_hold_en();                      // released in HeltecV4Board::begin on wake
 #endif
+#if (defined(HAS_TDECK_GT911) && !defined(HAS_TDECK_PRO)) || \
+    (!defined(HELTEC_LORA_V4_R8) && (defined(HELTEC_LORA_V4_TFT) || defined(HELTEC_LORA_V4)))
+  // Plain T-Deck / T-Deck Plus and the Heltec V4 TFT (beta_117): power-off used to reach
+  // deep sleep with the SX1262 still in continuous receive (about 5 mA, and the V4.3's
+  // FEM on top) although only the button can wake the board. Sleep the radio, keep its
+  // select HIGH so a floating line cannot wake it, and on the V4 park the FEM. The board's
+  // begin() releases the NSS hold on the deep-sleep wake; a reset or the power switch
+  // clears it anyway.
+  radio_driver.powerOff();
+#if !defined(HAS_TDECK_GT911)
+  board.loRaFEMControl.setSleepModeEnable();
+#endif
+  digitalWrite(P_LORA_NSS, HIGH);
+  rtc_gpio_hold_en((gpio_num_t)P_LORA_NSS);
+#endif
 #if defined(HAS_TDECK_MAX)
   // The Max is not the Pro: its peripheral power enables live behind the
   // XL9555, which stays powered in deep sleep and keeps its output latches.
@@ -64291,6 +65049,46 @@ static void powerOffNow() {
 #endif
 }
 #endif  // directly wakeable PIN_USER_BTN (powerOffCb)
+
+// ---- Low battery switch-off, T-Deck / T-Deck Plus and Heltec V4 (beta_117) ----------
+// The Pager, M9 and X2 already switch themselves off before the cell runs flat (a LiPo
+// left empty for long can be damaged for good). These boards read the cell through a
+// divider only, so the guard is careful: it acts only after this boot has seen the cell
+// at a healthy voltage on battery (so a board with no battery, or a misreading divider,
+// never switches itself off), and only after 30 s of readings at or below 3.4 V. Then
+// the screen wakes, a 10 s countdown runs, and plugging in cancels it. Settings >
+// Battery > Low battery switch-off turns it off.
+#if CAP_LOWBATT_GUARD
+static void lowBatteryGuardTick(uint32_t now) {
+  static uint32_t s_ms = 0;
+  static bool     s_seen_healthy = false;
+  static uint8_t  s_low_reads = 0;
+  static uint32_t s_off_at = 0;
+  if (now < 30000 || now - s_ms < 5000) return;   // let the boot and the divider settle
+  s_ms = now;
+  if (!g_lv.task) return;
+  const uint16_t mv = batteryMvSampled();
+  const bool on_usb = batteryOnExternalPower(batteryMvSmoothed());
+  if (on_usb || mv < 2800 || !touchPrefsGetLowBattWarn()) {   // < 2.8 V: no cell, or nonsense
+    if (s_off_at && on_usb) g_lv.task->showAlert(TR("Charging: switch-off cancelled"), 2500);
+    s_off_at = 0;
+    s_low_reads = 0;
+    return;
+  }
+  if (mv >= 3700 && mv <= 4300) s_seen_healthy = true;
+  if (!s_seen_healthy || mv > 3400) { s_low_reads = 0; s_off_at = 0; return; }
+  if (++s_low_reads < 6) return;                   // 6 readings, 30 s: not a transmit dip
+  if (!s_off_at) {
+    s_off_at = now + 10000;
+    if (g_lv.task->isManualLock()) g_lv.task->lockscreenReveal();
+    else                           g_lv.task->wakeScreen();
+    g_lv.task->showAlert(TR("Battery empty: switching off in 10 s to protect it. Plug in to cancel."), 9500);
+  } else if ((int32_t)(now - s_off_at) >= 0) {
+    s_off_at = 0;
+    powerOffNow();
+  }
+}
+#endif
 
 // Power menu > Lock (replaces Download mode, which forced the ROM bootloader on the next
 // reset: on native-USB boards it often left a port esptool could not open, and the web
@@ -64462,6 +65260,76 @@ static void ccDndCb(lv_event_t* e) {
   refreshStatusLabels();   // update the status-bar DND moon right away
   openControlCenter();     // rebuild so the chip's icon + highlight flip
 }
+
+#if defined(HELTEC_V4_EXPANSION_IO_PIN) && !defined(HELTEC_LORA_V4_R8)
+// What an assignable button does (beta_117, #419): kBtnActionNames lists them in the same
+// order, for Settings > Display > Buttons. 0 is the button's own default.
+static void btnBack() {
+  // The established keypad Back ladder: frontmost controls first, then app page, popup,
+  // chat, and finally the Home tab.
+  const int popup_result = popupRegistryDismissTopAboveAppDrawer();
+  if (popup_result == 0) {
+    if      (s_apppage_close)                    s_apppage_close();
+    else if (anyPopupOpen())                     popupRegistryDismissTop();
+    else if (g_lv.dm.detail_open)                closeChatPanel(&g_lv.dm);
+    else if (g_lv.ch.detail_open)                closeChatPanel(&g_lv.ch);
+    else if (getActiveTab() != HOME_TAB_INDEX)   goToTab(HOME_TAB_INDEX);
+  }
+}
+static void btnHome() {
+  // A deliberate root action. Respect an undismissable progress overlay, otherwise close
+  // every layer and return to the widgets.
+  bool clear = true;
+  for (int i = 0; i < 8 && anyPopupOpen(); ++i) {
+    if (!popupRegistryDismissTop()) { clear = false; break; }
+  }
+  if (clear && !anyPopupOpen()) {
+    if (s_apppage_close) s_apppage_close();
+    if (g_lv.dm.detail_open) closeChatPanel(&g_lv.dm);
+    if (g_lv.ch.detail_open) closeChatPanel(&g_lv.ch);
+    goToTab(HOME_TAB_INDEX);
+    setHomeDrawer(false);
+  }
+}
+static void runBtnAction(uint8_t a, bool hold) {
+  if (!g_lv.task) return;
+  if (a == 0) a = hold ? 2 : 1;
+  switch (a) {
+    case 1: btnBack(); break;
+    case 2: btnHome(); break;
+    case 3: g_lv.task->lockScreen(); break;
+    case 4: g_lv.task->showAlert(g_lv.task->sendAdvertFlood() ? TR("Advert sent") : TR("Send failed"), 1000); break;
+    case 5: g_lv.task->toggleGPS(); g_lv.task->showAlert(g_lv.task->getGPSState() ? TR("GPS on") : TR("GPS off"), 900); break;
+    case 6: {
+#if defined(ESP32)
+      const bool on = wifiConfigGetRadioEnabled();
+      if (!on && !wifiPrepareEnable()) break;
+      wifiRadioSwitch(!on);
+      g_lv.task->showAlert(on ? TR("Wi-Fi off") : TR("Wi-Fi on"), 900);
+#endif
+      break;
+    }
+    case 7: {
+#if defined(ESP32)
+      if (!g_lv.task->hasBleCapability()) break;
+      const bool requested = bleRequestedOrEnabled();
+      if (requested) g_lv.task->disableBle();
+      else if (!g_lv.task->enableBle()) { g_lv.task->showAlert(bleEnableFailureText(), 2600); break; }
+      g_lv.task->showAlert(requested ? TR("Bluetooth off") : TR("Bluetooth on"), 900);
+#endif
+      break;
+    }
+    case 8:
+      s_quiet_manual = !s_quiet_manual;
+      g_lv.task->showAlert(s_quiet_manual ? TR("Do Not Disturb on") : TR("Do Not Disturb off"), 900);
+      refreshStatusLabels();
+      break;
+    case 9:  btnHome(); goToTab(CHAT_INBOX_TAB_INDEX); break;
+    case 10: btnHome(); goToTab(MAP_TAB_INDEX); break;
+    default: break;   // 11: nothing
+  }
+}
+#endif
 
 #if CAP_ANTENNA_SELECT
 // The antenna chip: shows the live antenna (filled = external, "MMCX" or "On-board" under the icon). A tap
@@ -65083,6 +65951,12 @@ static bool ccClockStrings(char* clock_s, size_t clock_cap, char* date_s, size_t
 #endif
   return current;
 }
+static void ccBattText(char* out, size_t cap, uint16_t mv, int pct) {
+  if (batteryIsCharging(mv))
+    snprintf(out, cap, "%s  %u.%02uV", TR("Charging"), (unsigned)(mv / 1000), (unsigned)((mv % 1000) / 10));
+  else
+    snprintf(out, cap, "%d%%  %u.%02uV", pct < 0 ? 0 : pct, (unsigned)(mv / 1000), (unsigned)((mv % 1000) / 10));
+}
 static void openControlCenter() {
 #if defined(TLORA_PAGER) || defined(HAS_THINKNODE_M9)
   const bool cc_fresh = (s_cc_root == nullptr);   // not a rebuild after a chip was toggled
@@ -65201,15 +66075,12 @@ static void openControlCenter() {
   lv_obj_align(dt, LV_ALIGN_TOP_LEFT, 0, 21);
 
   // ---- Battery + Wi-Fi info (right) ----
-  const uint16_t mv = batteryMvSmoothed();
-  const int pct = batteryPercentFromMv(mv);
+  // The status bar's own reading (s_batt_view_*), so the two always agree.
+  if (!s_batt_view_mv) { s_batt_view_mv = batteryMvSmoothed(); s_batt_view_pct = batteryPercentFromMv(s_batt_view_mv); }
+  const uint16_t mv = s_batt_view_mv;
+  const int pct = s_batt_view_pct;
   char batt_s[28];
-  if (batteryIsCharging(mv))
-    snprintf(batt_s, sizeof batt_s, "%s  %u.%02uV", TR("Charging"),
-             (unsigned)(mv / 1000), (unsigned)((mv % 1000) / 10));
-  else
-    snprintf(batt_s, sizeof batt_s, "%d%%  %u.%02uV",
-             pct < 0 ? 0 : pct, (unsigned)(mv / 1000), (unsigned)((mv % 1000) / 10));
+  ccBattText(batt_s, sizeof batt_s, mv, pct);
   char winfo[40] = "Wi-Fi off";
 #if defined(ESP32)
   if (WiFi.status() == WL_CONNECTED)
@@ -65261,6 +66132,7 @@ static void openControlCenter() {
         : (!chg && pct >= 0 && pct < 15) ? COLOR_STATUS_DANGER : COLOR_HUE[HUE_DEVICE]), LV_PART_MAIN);
   }
   lv_obj_t* bi = lv_label_create(brow);
+  s_cc_batt_label = bi;
   lv_label_set_text(bi, batt_s);
   lv_obj_set_style_text_font(bi, &g_font_12, LV_PART_MAIN);
   lv_obj_set_style_text_color(bi, lv_color_hex(COLOR_SUB), LV_PART_MAIN);
@@ -69729,7 +70601,20 @@ static void docCaptureTour() {
 // Not while the screensaver is up: it reports the screen as off (for input), but it
 // is lit and animating, and light-sleeping would freeze it mid-frame.
 static bool tsScreenOff()  { return g_lv.task && g_lv.task->isScreenOff() && !s_ssaver_on; }
-static bool tsNoClient()   { return the_mesh.getProtoNumClients() == 0 && !g_usb_files_owns_serial; }   // public accessor (proto_num_clients is private)
+// A connected phone app no longer keeps the saver off for good (beta_117): the phone
+// in a pocket is the normal case. The gate opens once the link has been quiet for a
+// few seconds, so a sync or a burst of commands runs at full speed, and the park is
+// kept short while a client is connected (tsNextWakeForcingDueMs). USB Files still
+// holds it shut: a transfer wants every loop.
+static constexpr uint32_t TS_CLIENT_QUIET_MS = 3000;
+static constexpr uint32_t TS_CLIENT_PARK_MS  = 15;
+static bool tsNoClient() {
+  if (g_usb_files_owns_serial || !g_lv.task) return false;
+  // The live transport state, not the protocol-version table: that stays cached after a
+  // disconnect (#960).
+  if (!g_lv.task->hasConnection()) return true;
+  return the_mesh.msSinceClientActivity() >= TS_CLIENT_QUIET_MS;
+}
 // tsWifiOff: true only when the WiFi radio is actually powered off. The question
 // the gate is asking is "is the modem drawing power", and WiFi.getMode() answers
 // exactly that — WIFI_OFF means esp_wifi is stopped. (WiFi.status() != WL_CONNECTED,
@@ -69776,6 +70661,8 @@ static uint32_t tsNextWakeForcingDueMs(uint32_t now_ms) {
       && retry_delay < next_delay) {
     next_delay = retry_delay;
   }
+  // A connected app gets an answer within about one Bluetooth connection interval.
+  if (g_lv.task && g_lv.task->hasConnection() && next_delay > TS_CLIENT_PARK_MS) next_delay = TS_CLIENT_PARK_MS;
   return next_delay;
 }
 static uint32_t tsEpochNow() { return (uint32_t)time(nullptr); }
@@ -69788,7 +70675,7 @@ static const char* tsBlockReason() {
   if (!touchSleep::enabled())  return nullptr;          // hidden, not blocked
   if (!tsOnBattery())          return TR("USB powered");
   if (!tsWifiOff())            return TR("remote view open");
-  if (!tsNoClient())           return TR("client connected");
+  if (!tsNoClient())           return TR("app busy");
   if (!tsMeshIdle())           return TR("mesh busy");
   return nullptr;   // ready — only screen-off remains for the gate to pass
 }
@@ -69808,6 +70695,31 @@ static const char* tsWakeReasonStr(touchSleep::WakeReason r) {
   }
 }
 
+#if defined(WADA_EXPERIMENTAL_PM_SLEEP)
+static bool tsUsbIdle() {
+#if defined(HAS_THINKNODE_M9) || defined(TLORA_PAGER)
+  // The M9's UART bridge cannot report host attachment through Serial.
+  if (board.externalPowerPresent() != 0) return false;
+#endif
+#if defined(HAS_THINKNODE_M9)
+  return true;
+#elif ARDUINO_USB_MODE
+  return !HWCDC::isPlugged();
+#else
+  // CDC's line state misses hosts that have enumerated without opening a port.
+  return !tud_connected() && !tud_mounted() && !tud_suspended();
+#endif
+}
+
+static bool tsCanLightSleep() {
+  // Timer-only sleep can miss bytes from the GPS receiver on Serial1.
+  return !s_spectrum_active && g_lv.task && !g_lv.task->getGPSState() &&
+         WiFi.getMode() == WIFI_OFF &&
+         esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_ENABLED &&
+         tsUsbIdle();
+}
+#endif
+
 static void uiInstallTouchSleepHooks() {
   touchSleep::Hooks h{};
   h.screenOff = tsScreenOff;  h.noClient = tsNoClient;
@@ -69815,6 +70727,10 @@ static void uiInstallTouchSleepHooks() {
   h.onBattery = tsOnBattery;  h.meshIdle = tsMeshIdle;
   h.nextWakeForcingDueMs = tsNextWakeForcingDueMs;
   h.epochNow = tsEpochNow;
+#if defined(WADA_EXPERIMENTAL_PM_SLEEP)
+  h.lightSleepAllowed = tsCanLightSleep;
+  h.pollRadioAfterPark = [] { radio_driver.recoverRxAfterPark(); };
+#endif
   touchSleep::begin(h);
 }
 
@@ -71263,7 +72179,9 @@ static void updateGlobalStatusBar() {
   // actual name change — re-setting LONG_SCROLL each tick would restart the
   // marquee and it'd never advance.
   static bool s_left_home_cfg  = false;
-  static char s_left_home_name[24] = {0};
+  // Big enough for any node name (32) or city: a shorter copy never matched a longer name,
+  // so the window was reconfigured every tick and its marquee never moved (#1045).
+  static char s_left_home_name[48] = {0};
   {
     int htab = (g_lv.tabview) ? (int)lv_tabview_get_tab_act(g_lv.tabview) : -1;
     bool home_zone = (s_settings_open_cat < 0) && !s_apppage_title && (s_chat_title[0] == '\0') && (htab == HOME_TAB_INDEX);
@@ -71637,6 +72555,8 @@ static void updateGlobalStatusBar() {
   const uint16_t mv = batteryMvSmoothed();
   const bool charging = batteryIsCharging(mv);
   const int pct = batteryPercentFromMv(mv);
+  s_batt_view_mv = mv;
+  s_batt_view_pct = pct;
   static int s_last_pct = -9999;
   static bool s_last_charging = false;
   if (pct != s_last_pct || charging != s_last_charging) {
@@ -76450,6 +77370,11 @@ static void refreshStatusLabels() {
   // connects/drops, without having to close and reopen the panel.
   if (s_cc_root) {
     if (s_cc_gps_label) setLabelIfChanged(s_cc_gps_label, gpsStatusStr(true));
+    if (s_cc_batt_label && s_batt_view_mv) {
+      char b[28];
+      ccBattText(b, sizeof b, s_batt_view_mv, s_batt_view_pct);
+      setLabelIfChanged(s_cc_batt_label, b);
+    }
     if (s_cc_clock_label && s_cc_date_label) {
       char c[12] = "--:--", d[28] = "";
       const bool cur = ccClockStrings(c, sizeof c, d, sizeof d);
@@ -79515,9 +80440,13 @@ static void chanScopeMuteCb(lv_event_t* e) {
   if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
   if (!s_chanscope_name[0]) return;
   const bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
-  uint8_t f = touchPrefsGetChannelMute(s_chanscope_name);
-  f = on ? (uint8_t)(f | TOUCH_CHMUTE_MSG) : (uint8_t)(f & ~TOUCH_CHMUTE_MSG);
-  touchPrefsSetChannelMute(s_chanscope_name, f);
+  // beta_117: the switch is the channel's level for ordinary messages, Silent or Default
+  // (the chat list's hold menu offers all four).
+  uint8_t sec[32];
+  if (chanSecretByName(s_chanscope_name, sec))
+    notifyPrefs::setChannelLevel(sec, false, on ? notifyPrefs::LVL_SILENT : notifyPrefs::LVL_DEFAULT);
+  const uint8_t f = touchPrefsGetChannelMute(s_chanscope_name);
+  if (f & TOUCH_CHMUTE_MSG) touchPrefsSetChannelMute(s_chanscope_name, (uint8_t)(f & ~TOUCH_CHMUTE_MSG));
 }
 // "*" in the channel's scope field: send this channel unscoped even when a default
 // region is set (#1020). Blank still means "use the default".
@@ -80205,7 +81134,7 @@ static void openChannelScopeModal(int slot, const char* name) {
   lv_obj_t* mute_sw = lv_switch_create(s_chanscope_modal);
   lv_obj_set_size(mute_sw, SC(48), SC(26));
   lv_obj_set_pos(mute_sw, sw - SC(48) - SC(10), SC(115));
-  if (touchPrefsGetChannelMute(s_chanscope_name) & TOUCH_CHMUTE_MSG)
+  if (chanOwnLevel(s_chanscope_name, false) == notifyPrefs::LVL_SILENT)
     lv_obj_add_state(mute_sw, LV_STATE_CHECKED);
   lv_obj_add_event_cb(mute_sw, chanScopeMuteCb, LV_EVENT_VALUE_CHANGED, nullptr);
 
@@ -82906,6 +83835,26 @@ bool luaHostBeep() {
 void luaHostToast(const char* msg, int ms) {
   if (g_lv.task) g_lv.task->showAlert(msg, ms);
 }
+// wada.sys.notify (beta_117): an app's alert, as a message's would be: the chime (the
+// mention sound when urgent), the buzz, the screen woken if it is dark and not locked,
+// and the text as a notice. Do Not Disturb and the master Sound switch apply. The app
+// layer rate-limits it.
+void luaHostNotify(const char* title, const char* text, bool urgent) {
+  if (!g_lv.task) return;
+  static char msg[160];
+  snprintf(msg, sizeof msg, "%s%s%s", title ? title : "", (title && title[0] && text && text[0]) ? ": " : "", text ? text : "");
+  const bool dnd = dndActive();
+  if (!dnd) {
+#if defined(HAS_UI_SOUND) || defined(HAS_TANMATSU)
+    if (!g_lv.task->isBuzzerQuiet()) uiPlaySlot(urgent ? TOUCH_SND_MEN : TOUCH_SND_MSG);
+#endif
+#if defined(HAS_UI_VIBRATE)
+    if (touchPrefsGetVibrate()) uiVibrateSlot(urgent ? TOUCH_SND_MEN : TOUCH_SND_MSG);
+#endif
+    if (g_lv.task->isScreenOff() && !g_lv.task->isManualLock()) g_lv.task->wakeScreen();
+  }
+  g_lv.task->showAlert(msg, urgent ? 6000 : 3500);
+}
 fs::FS* luaHostAppFs() { return uiDataFsReady() ? s_ui_data_fs : nullptr; }
 void luaHostAppPath(char* out, size_t cap, const char* rel) {
   snprintf(out, cap, "%s%s", s_ui_data_root, rel);   // SD-rooted stores prefix /meshcomod
@@ -84326,6 +85275,39 @@ int luaHostContactAt(int idx, char* name, size_t name_cap, int* type, uint32_t* 
                   ? now - ci.last_advert_timestamp : 0;
   return 1;
 }
+// The MeshCore packet hash as 16 hex digits (the key CoreScope indexes packets by).
+static void luaHashHex(const uint8_t* h, char* out) {
+  static const char* hx = "0123456789abcdef";
+  for (int i = 0; i < 8; i++) { out[i * 2] = hx[h[i] >> 4]; out[i * 2 + 1] = hx[h[i] & 15]; }
+  out[16] = '\0';
+}
+bool luaHostRxLogHash(int idx, char* out17) {
+  MyMesh::UiRxRec r;
+  out17[0] = '\0';
+  if (idx < 0 || !the_mesh.uiRxLogGet((uint8_t)idx, r)) return false;
+  bool any = false;
+  for (uint8_t b : r.hash) any |= b != 0;
+  if (!any) return false;
+  luaHashHex(r.hash, out17);
+  return true;
+}
+// wada.mesh.sent() (beta_117): the last flood messages this node sent, from any screen.
+int luaHostSentAt(int idx, char* hash17, uint32_t* fp, uint32_t* epoch, char* chan, size_t chan_cap) {
+  MyMesh::UiSentRec r;
+  if (idx < 0 || !the_mesh.uiSentGet((uint8_t)idx, r)) return 0;
+  luaHashHex(r.hash, hash17);
+  *fp = r.fp;
+  *epoch = r.epoch;
+  chan[0] = '\0';
+  if (r.is_chan) {
+    for (int i = 0; i < MAX_GROUP_CHANNELS; i++) {
+      ChannelDetails cd;
+      if (!the_mesh.getChannel(i, cd)) continue;
+      if (memcmp(cd.channel.secret, r.chan_id, sizeof r.chan_id) == 0) { snprintf(chan, chan_cap, "%s", cd.name); break; }
+    }
+  }
+  return r.is_chan ? 1 : 2;   // 1 = a channel message, 2 = a direct message sent as a flood
+}
 int luaHostRxLogAt(int idx, uint32_t* ms_ago, int* ptype, int* rssi, float* snr, int* hops,
                    int* route, int* len, int* org_kind, char* org_hex, size_t org_cap,
                    uint32_t* at_ms, uint8_t* path, uint8_t* path_bytes, uint8_t* path_hash_sz,
@@ -84598,6 +85580,28 @@ void luaHostRequestDmSendPerm(const char* app_id, const char* app_name) {
   showConfirm(msg, TR("Allow"), +[]() { luaPermSetBit(s_lua_perm_target, LUA_PERM_DM_SEND, true); });
 }
 
+// wada.mesh.send_data (beta_117): a datagram on a channel the device has, as a flood.
+bool luaHostMeshSendData(const char* chan_name, const uint8_t* data, size_t len) {
+  if (!chan_name || !*chan_name || !data || !len || len > MAX_GROUP_DATA_LENGTH) return false;
+  for (int i = 0; i < MAX_GROUP_CHANNELS; i++) {
+    ChannelDetails cd;
+    if (!the_mesh.getChannel(i, cd) || !cd.name[0] || strcmp(cd.name, chan_name) != 0) continue;
+    uint8_t path[1];
+    return the_mesh.sendGroupData(cd.channel, path, OUT_PATH_UNKNOWN, DATA_TYPE_DEV, data, (int)len);
+  }
+  return false;
+}
+// From MyMesh::onChannelDataRecv: an app datagram, for the running app.
+#if CAP_LUA_SDK_EXT
+extern void luaAppChannelData(const char* chan, const uint8_t* d, size_t n, int8_t snr_q4, uint8_t hops);
+#endif
+void uiAppChannelData(const char* chan, const uint8_t* d, size_t n, int8_t snr_q4, uint8_t hops) {
+#if CAP_LUA_SDK_EXT
+  luaAppChannelData(chan, d, n, snr_q4, hops);
+#else
+  (void)chan; (void)d; (void)n; (void)snr_q4; (void)hops;
+#endif
+}
 bool luaHostMeshSendChannel(const char* chan_name, const char* text) {
   if (!chan_name || !*chan_name || !text || !*text) return false;
   char unshaped[MAX_TEXT_LEN + 1];   // an app's text field shapes Arabic too (#582)
@@ -84630,6 +85634,12 @@ bool luaHostMeshSendChannel(const char* chan_name, const char* text) {
 lv_coord_t luaHostAppBarH() { return statusBarCurH(); }
 
 uint32_t luaHostLastSentFp() { return the_mesh.uiLastSentFp(); }
+bool luaHostLastSentHash(char* out17) {
+  uint8_t h[8];
+  if (!the_mesh.uiLastSentHash(h)) { out17[0] = '\0'; return false; }
+  luaHashHex(h, out17);
+  return true;
+}
 uint8_t  luaHostRepeatsForFp(uint32_t fp) { return fp ? the_mesh.uiRepeatsForFp(fp) : 0; }
 uint8_t  luaHostRepeatHop(uint32_t fp, uint8_t idx, uint8_t* out, uint8_t cap) {
   return the_mesh.uiRepeatHop(fp, idx, out, cap);
@@ -85068,6 +86078,27 @@ bool luaHostPingTakeResult(int8_t* their_snr, int8_t* our_snr, uint8_t* extra_ho
   return true;
 }
 void luaHostPingCancel() { s_lua_ping_tag = 0; s_lua_ping_done = false; }
+// The route of the last trace, hop by hop as hex (beta_117): what on_ping's `route`
+// lists beside hop_snr. Returns the hop count; out[i] holds up to 8 hex digits.
+int luaHostPingRoute(char (*out)[9], int max) {
+  const uint8_t* r = nullptr; uint8_t sz = 1;
+  const uint8_t bytes = the_mesh.uiLastTraceRoute(&r, &sz);
+  int n = sz ? bytes / sz : 0;
+  if (n > max) n = max;
+  for (int i = 0; i < n; i++) luaPubkeyHex(r + i * sz, sz, out[i], sizeof out[i]);
+  return n;
+}
+// wada.mesh.trace(hops): a trace along hops the app gives (hex, 1, 2 or 4 bytes each, all
+// the same size). It ends at whoever hears its last forwarder, so an app routes it out and
+// back for the answer to reach us. Same one-at-a-time slot as luaHostMeshPing.
+uint32_t luaHostMeshTrace(const uint8_t* route, uint8_t bytes, uint8_t hop_sz, const char** err) {
+  if (s_lua_ping_tag || s_ui_ping_deadline_ms != 0 || s_trace_route_pending) { *err = "radio busy"; return 0; }
+  const uint32_t tag = the_mesh.uiSendTraceAlong(route, bytes, hop_sz);
+  if (!tag) { *err = "bad route"; return 0; }
+  s_lua_ping_tag = tag;
+  s_lua_ping_done = false;
+  return tag;
+}
 
 // type_filter is a bitmask over ADV_TYPE_*; 0 means every node type.
 // Returns the scan tag (non-zero) if the probe went out.
@@ -85084,6 +86115,28 @@ void luaHostSelfInfo(char* name, size_t name_cap, double* lat, double* lon,
   if (lat_e6) *lat_e6 = (int32_t)llround(*lat * 1.0e6);
   if (lon_e6) *lon_e6 = (int32_t)llround(*lon * 1.0e6);
   if (pk_hex && pk_cap) luaPubkeyHex(the_mesh.self_id.pub_key, 4, pk_hex, pk_cap);
+}
+
+// Full 32-byte public keys, 64 hex digits (beta_117): CoreScope's node lookups
+// (/api/nodes/<key>/reach) take the whole key; the 8-hex `pubkey` is only a prefix.
+// Public keys are public by design: every advert carries one.
+bool luaHostContactKey(int idx, char* out65) {
+  ContactInfo ci;
+  out65[0] = '\0';
+  if (idx < 0 || !the_mesh.getContactByIdx((uint32_t)idx, ci)) return false;
+  luaPubkeyHex(ci.id.pub_key, PUB_KEY_SIZE, out65, 65);
+  return true;
+}
+void luaHostSelfKey(char* out65) { luaPubkeyHex(the_mesh.self_id.pub_key, PUB_KEY_SIZE, out65, 65); }
+// A contact's stored route (beta_117), hop by hop as hex; -1 = none known (flood).
+int luaHostContactPath(int idx, char (*out)[9], int max) {
+  ContactInfo ci;
+  if (idx < 0 || !the_mesh.getContactByIdx((uint32_t)idx, ci)) return -1;
+  if (ci.out_path_len == OUT_PATH_UNKNOWN || !mesh::Packet::isValidPathLen(ci.out_path_len)) return -1;
+  const int hops = ci.out_path_len & 63, sz = (ci.out_path_len >> 6) + 1;
+  int n = hops < max ? hops : max;
+  for (int i = 0; i < n; i++) luaPubkeyHex(&ci.out_path[i * sz], sz, out[i], sizeof out[i]);
+  return n;
 }
 
 // ---- Discovery results (read side) -----------------------------------------
@@ -87256,6 +88309,7 @@ int UITask::appendMessage(const char* thread, const char* sender, const char* te
   m.snr_q4      = snr_q4;
   m.rssi        = rssi;
   m.sent_fp     = sent_fp;
+  m.rx_fp       = 0;
   m.in_scope    = in_scope;
   m.in_path_n   = (in_path && in_path_n) ? (in_path_n > MAX_UI_PATH ? (uint8_t)MAX_UI_PATH : in_path_n) : 0;
   if (m.in_path_n) memcpy(m.in_path, in_path, m.in_path_n);
@@ -87348,16 +88402,22 @@ void UITask::onTracePingResult(uint32_t tag, int8_t their_snr, int8_t our_snr,
   // dismissable popup, one line per hop's RX SNR, instead of the compact toast.
   if (s_trace_route_pending) {
     s_trace_route_pending = false;
-    char body[256];
+    // beta_117: name each hop and give both directions of its link (out = how it
+    // heard the trace, back = how the hop before it heard it return), and offer the
+    // map when two or more hops have a position.
+    const int plottable = buildRouteFromTrace(their_snr, our_snr, extra_hops, extra_snrs);
+    char body[512];
     int p = 0;
-    p += snprintf(body + p, sizeof(body) - p, "Per-hop RX SNR\n");
-    p += snprintf(body + p, sizeof(body) - p, "Hop 1   %+.1f dB", (double)their_dB);
-    for (int i = 0; i < extra_hops && extra_snrs && p < (int)sizeof(body); ++i) {
-      const float dB = ((float)extra_snrs[i]) / 4.0f;
-      p += snprintf(body + p, sizeof(body) - p, "\nHop %d   %+.1f dB", i + 2, (double)dB);
+    p += snprintf(body + p, sizeof(body) - p, "%s", TR("Out and back, per hop"));
+    for (int i = 0; i < s_route_n && p < (int)sizeof(body) - 1; ++i) {
+      const RouteNode& nd = s_route[i];
+      if (!nd.has_snr) continue;
+      const char* who = nd.name[0] ? nd.name : (nd.id[0] ? nd.id : nd.tag);
+      p += snprintf(body + p, sizeof(body) - p, "\n%s  %+.1f / %+.1f dB", who,
+                    (double)nd.snr_out / 4.0, (double)nd.snr_back / 4.0);
     }
-    snprintf(body + p, sizeof(body) - p, "\nReturn  %+.1f dB  (us)", (double)our_dB);
-    openTraceResultPopup("Trace route", body);
+    if (s_route_n == 0) snprintf(body + p, sizeof(body) - p, "\n%+.1f / %+.1f dB", (double)their_dB, (double)our_dB);
+    openTraceResultPopup(TR("Trace route"), body, plottable >= 2);
     return;
   }
   char msg[96];
@@ -87505,6 +88565,34 @@ static void stampSentTs(UITask::UIMessage* ring, int slot, uint32_t ts) {
   if (ring && slot >= 0 && ts > 1700000000 && ts < 2000000000) ring[slot].ts = ts;
 }
 
+// Links on Public (#606): the busiest shared channel is where links are least
+// welcome, and many come from people trying the firmware out. A message with a link
+// posted to Public asks first; Post sends it as it is (linkPublicSend).
+static bool s_link_public_ok = false;
+static bool textHasLink(const char* t) {
+  for (const char* p = t; p && *p; ++p) {
+    if (strncasecmp(p, "http://", 7) == 0 || strncasecmp(p, "https://", 8) == 0 || strncasecmp(p, "www.", 4) == 0)
+      return true;
+  }
+  return false;
+}
+static bool channelIsPublic(const ChannelDetails& cd) {
+  static const uint8_t kPublic[16] = { 0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a,
+                                       0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72 };
+  return memcmp(cd.channel.secret, kPublic, sizeof kPublic) == 0 || strcasecmp(cd.name, "Public") == 0;
+}
+static void linkPublicSend() {
+  if (!g_lv.task) return;
+  s_link_public_ok = true;
+  const bool sent = g_lv.task->composerSend();
+  s_link_public_ok = false;
+  if (sent) {
+    if (g_lv.ch.composer_ta) lv_textarea_set_text(g_lv.ch.composer_ta, "");
+    refreshChatDetailAsync(g_lv.ch);
+    g_lv.dirty_threads = true;
+  }
+}
+
 bool UITask::sendComposerToActiveThread(const char* override_text) {
   static uint32_t s_last_ui_tx_ts = 0;
   static uint8_t s_ui_tx_attempt = 4;
@@ -87540,6 +88628,11 @@ bool UITask::sendComposerToActiveThread(const char* override_text) {
     if (!ok) {
       showAlert(TR("Channel not found"), 1500);
       return false;
+    }
+    if (!s_link_public_ok && !override_text && channelIsPublic(cd) && textHasLink(truncated)) {
+      showConfirm(TR("Post a link to Public? Everyone on the mesh around you gets it, and links there are often unwelcome."),
+                  TR("Post"), linkPublicSend);
+      return false;   // the draft stays until Post
     }
     uint32_t ts = the_mesh.getRTCClock()->getCurrentTimeUnique();
     ts = core_clock_ratchets::nextSendTs(ts, s_last_ui_tx_ts);
@@ -89015,6 +90108,9 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
 
     // Buffered LoRa receive (experimental, default OFF): apply the saved opt-in.
     if (touchPrefsGetRxQueue()) radio_driver.rxQueueEnable(true);
+#if defined(WADA_RX_POWER_SAVING)
+    if (touchPrefsGetRxDutyCycle()) radio_driver.setRxDutyCycleEnabled(true);
+#endif
 
     buildUiTree();
   #if defined(HAS_TDECK_PRO)
@@ -89068,6 +90164,9 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   uiInstallTouchSleepHooks();
   // Restore the persisted on/off state (default OFF until the user enables it).
   touchSleep::setEnabled(touchPrefsGetSleepIdle());
+#endif
+#if defined(WADA_EXPERIMENTAL_PM_SLEEP)
+  touchSleep::setLightSleep(touchPrefsGetLightSleep());
 #endif
 }
 
@@ -90183,6 +91282,32 @@ static void touchPanelSleep(bool slp) {
   s_asleep = slp;
   display.panelSleep(slp);
 }
+#elif defined(HAS_CROWPANEL_35) || defined(HAS_RAK_TAP_V2)
+// ---- CrowPanel 3.5 (ILI9488) and RAK TAP (ST7789) panel sleep (beta_117) ----
+// Through LovyanGFX's own sleep()/wakeup() on the driver's device, so the commands
+// share its bus and lock. Same reason as above: backlight-off alone kept the panel
+// refreshing (power, burn-in). The 6 ms after SLPOUT is the datasheets' minimum
+// before the next command.
+static void touchPanelSleep(bool slp) {
+  static bool s_asleep = false;
+  if (slp == s_asleep) return;
+  s_asleep = slp;
+  display.panelSleep(slp);
+  delay(slp ? 5 : 6);
+}
+#elif defined(HAS_MESHPAGER_X2)
+// ---- MeshPager X2 panel sleep (beta_117) ----------------------------------
+// The same as the ST7789 boards: backlight-off alone left the panel refreshing
+// behind the dark backlight. The X2 driver sends SLPIN/SLPOUT through its own bus
+// object; the panel keeps its frame memory. The driver does not wait, so wait the
+// datasheet's 5 ms here before anything else goes to the panel.
+static void touchPanelSleep(bool slp) {
+  static bool s_asleep = false;
+  if (slp == s_asleep) return;
+  s_asleep = slp;
+  display.panelSleep(slp);
+  delay(slp ? 5 : 6);
+}
 #else
 static inline void touchPanelSleep(bool) {}
 #endif
@@ -90221,6 +91346,7 @@ static void maxSleepBannerShow(bool show) {
  * Panel RAM survives SLPIN, so wake is near-instant and the previous image is
  * still on the glass when the LED lights back up — no partial re-render. */
 static inline void touchScreenBacklight(bool on) {
+  if (on) darkRenderLeave();   // the wake's own repaint below must reach the panel
 #if defined(TLORA_PAGER)
   // Also has TFT_BL defined (=-1, disabling TFT_eSPI's own backlight pin
   // support), which would otherwise fall into the #elif defined(TFT_BL) branch
@@ -90281,12 +91407,14 @@ static inline void touchScreenBacklight(bool on) {
   heltecV4CapTouchSetSlowPoll(!on);
 #endif
 #elif defined(TFT_BL)
+  if (on) touchPanelSleep(false);   // wake the panel before lighting it (a no-op where none is defined)
   pinMode(TFT_BL, OUTPUT);
   #ifdef TFT_BACKLIGHT_ON
     digitalWrite(TFT_BL, on ? TFT_BACKLIGHT_ON : !TFT_BACKLIGHT_ON);
   #else
     digitalWrite(TFT_BL, on ? HIGH : LOW);
   #endif
+  if (!on) touchPanelSleep(true);   // then stop it driving the crystals (RAK TAP)
 #elif defined(HAS_TANMATSU)
   // Tanmatsu: the screen backlight is the CH32-driven display backlight (not LEDC / TFT_BL). Off = a
   // true 0 duty; on = restore the saved brightness. Without this, idle-off + sleep set _screen_off
@@ -90313,9 +91441,9 @@ static inline void touchScreenBacklight(bool on) {
 #elif defined(HAS_WIO_TRACKER_L2) || defined(HAS_CROWPANEL_35) || defined(HAS_CROWPANEL_50) || defined(HAS_CROWPANEL_P4_101) || \
       defined(HAS_SENSECAP_INDICATOR)
   // The display owns its backlight (I2C on Wio and the CrowPanel 5.0, PWM on the 3.5,
-  // LEDC on the Indicator).
-  if (on) applyBrightness(s_brightness_pct);
-  else    display.setBrightness(0);
+  // LEDC on the Indicator). The 3.5's panel sleeps too (touchPanelSleep; a no-op on the others).
+  if (on) { touchPanelSleep(false); applyBrightness(s_brightness_pct); }
+  else    { display.setBrightness(0); touchPanelSleep(true); }
 #elif defined(HAS_TDISPLAY_P4)
   // T-Display P4: the RM69A10 AMOLED has no backlight pin — "brightness" is the panel's own DCS
   // 0x51 register. Off = 0 (blanks the AMOLED), on = restore the saved brightness. Without this
@@ -90334,7 +91462,7 @@ static inline void touchScreenBacklight(bool on) {
 // stops listening to the mesh — we just stop burning 240 MHz to render nothing.
 // Restored to 240 MHz on wake so tile decode / rendering stays fast. Only
 // switches when the target changes (the call is a hard DFS switch).
-#if (defined(TLORA_PAGER) || defined(HAS_THINKNODE_M9)) && !defined(WADA_WEB)
+#if WADA_WIFI_PS_DARK
 // A joined Wi-Fi is the largest draw after the backlight: with the screen
 // dark and no app connected, let the modem sleep through more beacons (maximum
 // modem sleep: it wakes every listen interval instead of every DTIM). Still
@@ -90355,10 +91483,35 @@ static void pagerWifiPsUpdate(int screen_on) {
 #endif
 
 static void setCpuForScreen(bool screen_on) {
+#if defined(WADA_EXPERIMENTAL_PM_SLEEP)
+  if (touchSleep::pmOwnsCpuClock()) {
+#if (defined(TLORA_PAGER) || defined(HAS_THINKNODE_M9)) && !defined(WADA_WEB)
+    pagerWifiPsUpdate(screen_on);
+#endif
+    return;
+  }
+#endif
 #if defined(CONFIG_IDF_TARGET_ESP32P4)
   // The P4's Arduino HAL only accepts 360 MHz (240/80 log a "could not be set" error every screen
-  // toggle) — no DFS downclock available through this API on that chip, so skip entirely.
+  // toggle), so the P4 boards scale through ESP-IDF power management instead (beta_117): with
+  // the screen dark the CPU may drop to 40 MHz whenever nothing holds a lock (the SDMMC link to
+  // the C6, SPI to the radio and the display take theirs while they run); lit, it stays at 360.
+  // No light sleep. Needs CONFIG_PM_ENABLE (all three P4 builds since beta_117).
+#if CONFIG_PM_ENABLE
+  static int8_t s_dfs = -1;
+  const int8_t want = screen_on ? 0 : 1;
+  if (want != s_dfs) {
+    esp_pm_config_t cfg = {};
+    cfg.max_freq_mhz = 360;
+    cfg.min_freq_mhz = screen_on ? 360 : 40;
+    cfg.light_sleep_enable = false;
+    const esp_err_t err = esp_pm_configure(&cfg);
+    if (err == ESP_OK) s_dfs = want;
+    else Serial.printf("[PM] esp_pm_configure: %s\n", esp_err_to_name(err));
+  }
+#else
   (void)screen_on;
+#endif
 #else
   static int s_cur_mhz = 240;
   const int want = screen_on ? 240 : 80;
@@ -90366,7 +91519,7 @@ static void setCpuForScreen(bool screen_on) {
   setCpuFrequencyMhz(want);
   s_cur_mhz = want;
 #endif
-#if (defined(TLORA_PAGER) || defined(HAS_THINKNODE_M9)) && !defined(WADA_WEB)
+#if WADA_WIFI_PS_DARK
   pagerWifiPsUpdate(screen_on);
 #endif
 }
@@ -92412,6 +93565,51 @@ bool UITask::reactionLine(const char* thread, bool channel, const ReactionCodec:
 // sender parsing + thread routing in one place so the meta-aware path doesn't
 // drift from the plain path. `meta_flags` is 0 (no RX metadata) when called
 // from base newMsg; the touch UI ignores zero-meta entries in the Info popup.
+// ---- Notification levels (beta_117, #295; NotifyPrefs.h) ----
+// The sender's key for the message being taken in, set by newMsgFromPub* around the
+// call, so a DM's level can be looked up by key.
+static const uint8_t* s_notify_pub = nullptr;
+// The secret of the one channel with this name (false: none, or more than one).
+static bool chanSecretByName(const char* name, uint8_t out[32]) {
+  if (!name || !name[0]) return false;
+  int hits = 0;
+  for (int i = 0; i < MAX_GROUP_CHANNELS; i++) {
+    ChannelDetails cd;
+    if (!the_mesh.getChannel(i, cd) || !cd.name[0]) continue;
+    if (strcmp(cd.name, name) == 0) { if (hits++ == 0) memcpy(out, cd.channel.secret, 32); }
+  }
+  return hits == 1;
+}
+// A channel's own level for ordinary messages or @-mentions: its setting, else what an old
+// mute (by name) still says, else Default.
+static uint8_t chanOwnLevel(const char* name, bool mention) {
+  uint8_t sec[32];
+  uint8_t o = chanSecretByName(name, sec) ? notifyPrefs::channelLevel(sec, mention) : notifyPrefs::LVL_DEFAULT;
+  if (o == notifyPrefs::LVL_DEFAULT && (touchPrefsGetChannelMute(name) & (mention ? TOUCH_CHMUTE_MEN : TOUCH_CHMUTE_MSG)))
+    o = notifyPrefs::LVL_SILENT;
+  return o;
+}
+// Persistent alerts: a reminder for an unread chat at growing intervals (the first after
+// Settings > Sound > Remind after, then doubling up to 15 min, for about an hour). RAM only:
+// a reboot keeps the unread badges but does not replay old alarms. Reading the chat, or it
+// being marked read, ends the reminders (UITask::loop checks the unread count).
+struct PersistAlert { bool used; bool channel; int8_t slot; uint8_t step; uint32_t next_ms, start_ms; char thread[UITask::MAX_THREAD_NAME + 1]; };
+static PersistAlert s_persist[6];
+static void persistArm(const char* thread, bool channel, int slot) {
+  if (!thread || slot < 0) return;
+  const uint32_t now = millis();
+  PersistAlert* e = nullptr;
+  for (auto& p : s_persist) if (p.used && p.channel == channel && strncmp(p.thread, thread, UITask::MAX_THREAD_NAME) == 0) { e = &p; break; }
+  if (e) { if (slot > e->slot) e->slot = (int8_t)slot; return; }   // already reminding: a mention outranks a message
+  for (auto& p : s_persist) if (!p.used) { e = &p; break; }
+  if (!e) { e = &s_persist[0]; for (auto& p : s_persist) if ((int32_t)(p.start_ms - e->start_ms) < 0) e = &p; }   // the oldest goes
+  memset(e, 0, sizeof *e);
+  e->used = true; e->channel = channel; e->slot = (int8_t)slot;
+  e->start_ms = now;
+  e->next_ms = now + (uint32_t)notifyPrefs::remindMinutes() * 60000u;
+  snprintf(e->thread, sizeof e->thread, "%s", thread);
+}
+
 void UITask::newMsgImpl(uint8_t path_len, const char* from_name, const char* text, int msgcount,
                         uint8_t meta_flags, int8_t snr_q4, int8_t rssi,
                         const char* sender_override) {
@@ -92542,47 +93740,52 @@ void UITask::newMsgImpl(uint8_t path_len, const char* from_name, const char* tex
     }
   }
 
+  // What this message is owed (beta_117): the notification level of its channel or
+  // contact, or the default for its kind. Decided once; the chime, the buzz, the glance,
+  // the screen flash and a Persistent reminder all follow it (NotifyAlert::decideLevels).
+  static_assert(NotifyAlert::MSG == TOUCH_SND_MSG && NotifyAlert::DM == TOUCH_SND_DM &&
+                NotifyAlert::MEN == TOUCH_SND_MEN, "NotifyAlert.h mirrors the prefs' slots");
+  NotifyAlert::OutL nlo{NotifyAlert::NONE, false, false, false, true};
+  {
+    NotifyAlert::InL nl{};
+    nl.is_mention = channel && text && textMentionsMe(text);
+    nl.is_dm      = (g_last_event == UIEventType::contactMessage);   // private/direct message (or a room)
+    nl.lvl_msg = notifyPrefs::resolve(notifyPrefs::K_MSG, channel ? chanOwnLevel(thread, false) : notifyPrefs::LVL_DEFAULT);
+    nl.lvl_men = notifyPrefs::resolve(notifyPrefs::K_MEN, channel ? chanOwnLevel(thread, true) : notifyPrefs::LVL_DEFAULT);
+    uint8_t dm_own = notifyPrefs::LVL_DEFAULT;
+    if (!channel) {
+      const uint8_t* pub = s_notify_pub;
+      if (!pub) { const int ti = findThreadByName(thread, false); if (ti >= 0) pub = _ui_threads[ti].mesh_contact_pub; }
+      if (pub) dm_own = notifyPrefs::contactLevel(pub);
+    }
+    nl.lvl_dm = notifyPrefs::resolve(notifyPrefs::K_DM, dm_own);
+#if defined(HAS_UI_SOUND) || defined(HAS_TANMATSU)
+    nl.sound_quiet = isBuzzerQuiet();
+#else
+    nl.sound_quiet = true;
+#endif
+    nl.dnd = dndActive();
+#if defined(HAS_UI_VIBRATE)
+    nl.vibrate_on = touchPrefsGetVibrate();
+#endif
+    nlo = NotifyAlert::decideLevels(nl);
+  }
 #if defined(HAS_UI_SOUND) || defined(HAS_TANMATSU)
   // Notification chime (T-Deck I2S speaker / Heltec V4 piezo / Tanmatsu I2S codec).
-  // @-mentions get a distinct sound + their own enable, so an operator can mute message
-  // sounds but still hear @-mentions. Each respects the per-channel mute flags.
-  {
-    // Master Sound switch silences the chime only; Do Not Disturb silences chime and
-    // vibration. The rules: NotifyAlert.h (host-tested).
-    static_assert(NotifyAlert::MSG == TOUCH_SND_MSG && NotifyAlert::DM == TOUCH_SND_DM &&
-                  NotifyAlert::MEN == TOUCH_SND_MEN && NotifyAlert::MUTE_MSG == TOUCH_CHMUTE_MSG &&
-                  NotifyAlert::MUTE_MEN == TOUCH_CHMUTE_MEN, "NotifyAlert.h mirrors the prefs' slots");
-    NotifyAlert::In na{};
-    na.is_mention   = channel && text && textMentionsMe(text);
-    na.is_dm        = (g_last_event == UIEventType::contactMessage);   // private/direct message
-    na.cmute        = channel ? touchPrefsGetChannelMute(thread) : 0;
-    na.snd_mentions = touchPrefsGetSoundMentions();
-    na.snd_direct   = touchPrefsGetSoundDirect();
-    na.snd_messages = touchPrefsGetSoundMessages();
-    na.sound_quiet  = isBuzzerQuiet();
-    na.dnd          = dndActive();
+  // @-mentions get a distinct sound. Master Sound silences the chime only; Do Not
+  // Disturb silences chime and vibration.
+  if (nlo.sound) uiPlaySlot(nlo.slot);
 #if defined(HAS_UI_VIBRATE)
-    na.vibrate_on   = touchPrefsGetVibrate();
+  if (nlo.vib)   uiVibrateSlot(nlo.slot);
 #endif
-    const NotifyAlert::Out alert = NotifyAlert::decide(na);
-    if (alert.sound) uiPlaySlot(alert.slot);
-#if defined(HAS_UI_VIBRATE)
-    if (alert.vib)   uiVibrateSlot(alert.slot);
 #endif
-  }
-#endif
+  if (nlo.persist) persistArm(thread, channel, nlo.slot);
 #if defined(TLORA_PAGER)
   // Vibration motor: the same messages that would chime (the per-kind switches,
   // the channel mute bits and Do Not Disturb all apply), but its own switch rather
   // than the Sound master, so a pager can be silent and still buzz in a pocket.
-  if (touchPrefsGetVibrate() && !dndActive()) {
-    const bool is_mention = channel && text && textMentionsMe(text);
-    const bool is_dm = (g_last_event == UIEventType::contactMessage);
-    const uint8_t cmute = channel ? touchPrefsGetChannelMute(thread) : 0;
-    if (is_mention && touchPrefsGetSoundMentions() && !(cmute & TOUCH_CHMUTE_MEN)) vibPlayKind(2);
-    else if (is_dm) { if (touchPrefsGetSoundDirect()) vibPlayKind(1); }
-    else if (touchPrefsGetSoundMessages() && !(cmute & TOUCH_CHMUTE_MSG))          vibPlayKind(0);
-  }
+  if (touchPrefsGetVibrate() && !dndActive() && nlo.slot >= 0)
+    vibPlayKind(nlo.slot == NotifyAlert::MEN ? 2 : nlo.slot == NotifyAlert::DM ? 1 : 0);
 #endif
 #if defined(HAS_TOUCH_UI)
   // "At a glance": device unlocked but idle-dimmed to off -- light the plain
@@ -92609,14 +93812,7 @@ void UITask::newMsgImpl(uint8_t path_len, const char* from_name, const char* tex
   // text still lights the screen and prints itself in large type is the louder
   // half of the notification, not the quieter one. Mentions honour their own
   // mute bit, so a channel muted for chatter can still surface an @-mention.
-#if defined(ESP32)
-  const uint8_t glance_cmute = channel ? touchPrefsGetChannelMute(thread) : 0;
-  const bool glance_muted = channel &&
-      (textMentionsMe(text) ? (glance_cmute & TOUCH_CHMUTE_MEN) != 0
-                            : (glance_cmute & TOUCH_CHMUTE_MSG) != 0);
-#else
-  const bool glance_muted = false;
-#endif
+  const bool glance_muted = nlo.quiet;   // a Silent level stays off the glance and the flash too
 #if defined(HAS_M9_KEYBOARD)
   // M9 (#609): the message-flash wake can light the screen before this runs, which
   // used to skip the glance and leave the app (Commander) showing for the notify
@@ -92709,10 +93905,15 @@ void UITask::newMsgImpl(uint8_t path_len, const char* from_name, const char* tex
     }
   }
   const int msg_slot = _ui_msg_head;   // appendMessage writes _ui_msgs[head], then advances head
-  appendMessage(thread, sender, body, channel, false, true,
+  const int appended = appendMessage(thread, sender, body, channel, false, true,
                 0 /*ack_hash*/, DELIV_NONE,
                 meta_flags, path_len, snr_q4, rssi,
                 in_path_n ? in_path : nullptr, in_path_n, 0 /*sent_fp*/, in_scope);
+#if CAP_RX_ALT_PATHS
+  if (appended >= 0 && (meta_flags & MSG_META_IS_FLOOD)) _ui_msgs[msg_slot].rx_fp = the_mesh.uiLastRxFp();
+#else
+  (void)appended;
+#endif
   if (s_look_rainbow) { s_rb_flash_slot = msg_slot; s_rb_flash_at = millis(); }   // its bubble lands with a flash
   // Stamp the bubble with the sender's embedded send-time (stashed by MyMesh::
   // queueMessage) instead of "now" — fixes room-server history replay showing the
@@ -92779,7 +93980,9 @@ void UITask::newMsgImpl(uint8_t path_len, const char* from_name, const char* tex
 
 void UITask::newMsgFromPub(uint8_t path_len, const uint8_t* from_pub, const char* from_name, const char* text, int msgcount) {
   if (from_pub && touchPrefsIsIgnored(from_pub)) return;   // blocked sender — drop (no chat entry, no notify)
+  s_notify_pub = from_pub;   // the DM's notification level is looked up by key
   newMsg(path_len, from_name, text, msgcount);
+  s_notify_pub = nullptr;
   if (!from_pub || !from_name || !from_name[0]) return;
   const int t = findThreadByName(from_name, false);
   if (t < 0) return;
@@ -92800,7 +94003,9 @@ void UITask::newMsgFromPubWithMeta(uint8_t path_len, bool is_flood,
   if (from_pub && touchPrefsIsIgnored(from_pub)) return;   // blocked sender — drop (no chat entry, no notify)
   mapPulse(from_pub, MAP_PULSE_IN);   // a channel post has no from_pub: a ring around us
   const uint8_t meta_flags = MSG_META_HAS_RX | (is_flood ? MSG_META_IS_FLOOD : 0);
+  s_notify_pub = from_pub;
   newMsgImpl(path_len, from_name, text, msgcount, meta_flags, snr_q4, rssi);
+  s_notify_pub = nullptr;
   // Mirror newMsgFromPub's contact-pub plumbing so the newly-arrived DM
   // resolves back to its contact entry for replies.
   if (!from_pub || !from_name || !from_name[0]) return;
@@ -93408,6 +94613,34 @@ static void sdHealthTick() {
 }
 #endif
 
+// Dark-screen rendering (beta_117). With the backlight off, LVGL kept drawing every
+// status-bar tick and redrawing the drawer at the full 16 ms refresh period, and the
+// flush pushed it all over SPI to a panel nobody could see. While the screen is dark,
+// and nothing else wants its pixels (the screensaver, the at-a-glance message, the web
+// mirror, remote mode), the refresh timer slows to once a second: layout still
+// happens, so geometry reads stay right, but the flush skips the panel. Waking
+// restores the period and invalidates the whole screen. The T-Deck Pro's e-paper
+// shows its lock screen while "off", so it keeps rendering.
+static void darkRenderUpdate(bool screen_off) {
+#if defined(ESP32) && !defined(WADA_WEB) && !defined(HAS_TDECK_PRO) && !defined(DOC_CAPTURE)
+  bool dark = screen_off && !s_ssaver_on && s_glance_lit_ms == 0;
+#if CAP_REMOTE_ACCESS
+  if (g_web_mirror.active()) dark = false;
+#endif
+#if CAP_REMOTE_MODE
+  if (s_remote_mode) dark = false;
+#endif
+  if (dark == s_dark_render) return;
+  if (!dark) { darkRenderLeave(); return; }
+  lv_disp_t* d = lv_disp_get_default();
+  if (!d || !d->refr_timer) return;
+  s_dark_render = true;
+  lv_timer_set_period(d->refr_timer, 1000);
+#else
+  (void)screen_off;
+#endif
+}
+
 void UITask::loop() {
   unsigned long now = millis();
 #if defined(HAS_WIO_TRACKER_L2) || defined(HAS_MESHPAGER_X2)
@@ -93857,35 +95090,14 @@ void UITask::loop() {
         s_io_wake_consumed = _screen_off;
         if (_screen_off && !_manual_lock) wakeScreen();
       } else if (previous == LOW && !s_io_long_fired && !s_io_wake_consumed) {
-        // Match the established keypad Back ladder: frontmost controls first,
-        // then app page, popup, chat, and finally the Home tab.
-        const int popup_result = popupRegistryDismissTopAboveAppDrawer();
-        if (popup_result == 0) {
-          if      (s_apppage_close)                    s_apppage_close();
-          else if (anyPopupOpen())                     popupRegistryDismissTop();
-          else if (g_lv.dm.detail_open)                closeChatPanel(&g_lv.dm);
-          else if (g_lv.ch.detail_open)                closeChatPanel(&g_lv.ch);
-          else if (getActiveTab() != HOME_TAB_INDEX)   goToTab(HOME_TAB_INDEX);
-        }
+        runBtnAction(touchPrefsGetIoButton(false), false);   // default: Back (#419)
         noteUserInput();
       }
     }
     if (s_io_stable == LOW && !s_io_long_fired && !s_io_wake_consumed &&
         now - s_io_down_ms >= kIoHomeHoldMs) {
-      // Home is a deliberate root action. Respect an undismissable progress
-      // overlay, otherwise close every layer and return to the widgets.
-      bool clear = true;
-      for (int i = 0; i < 8 && anyPopupOpen(); ++i) {
-        if (!popupRegistryDismissTop()) { clear = false; break; }
-      }
-      if (clear && !anyPopupOpen()) {
-        if (s_apppage_close) s_apppage_close();
-        if (g_lv.dm.detail_open) closeChatPanel(&g_lv.dm);
-        if (g_lv.ch.detail_open) closeChatPanel(&g_lv.ch);
-        goToTab(HOME_TAB_INDEX);
-        setHomeDrawer(false);
-        noteUserInput();
-      }
+      runBtnAction(touchPrefsGetIoButton(true), true);   // default: Home (#419)
+      noteUserInput();
       s_io_long_fired = true;
     }
   }
@@ -94205,6 +95417,32 @@ void UITask::loop() {
   // The clock stands still while the boot splash is up: a boot slower than the
   // timeout locked the T-Deck Pro on its first pass with the splash still on the
   // glass (#762). ScreenIdleClock.h, host-tested.
+#if defined(HAS_CC_BRIGHTNESS) && !defined(HAS_TDECK_PRO) && !defined(WADA_WEB)
+  // Dim stage (beta_117): 10 s before the screen goes off it drops to a quarter of the
+  // set brightness, as phones do, so the last seconds cost little and a glance tells you
+  // it is about to sleep. Any input restores it; the screensaver, when it takes over, sets
+  // its own level. Skipped for short timeouts. s_brightness_pct keeps the user's
+  // level throughout, so the wake and the next timeout start from it.
+  {
+    static int16_t s_dim_saved = -1;
+    const uint32_t idle = (uint32_t)now - (uint32_t)_last_input_ms;
+    const bool want_dim = !_screen_off && _screen_timeout_ms >= 20000 &&
+                          (int32_t)((uint32_t)now - (uint32_t)_last_input_ms) >= 0 &&
+                          idle + 10000u >= _screen_timeout_ms && !s_glance_lit_ms;
+    if (want_dim && s_dim_saved < 0) {
+      s_dim_saved = s_brightness_pct;
+      uint8_t low = (uint8_t)(s_brightness_pct / 4);
+      if (low < 5) low = 5;
+      if (low < s_brightness_pct) applyBrightness(low);
+      s_brightness_pct = (uint8_t)s_dim_saved;   // the stored level stays the user's
+    } else if (!want_dim && s_dim_saved >= 0) {
+      // Input came back. Gone dark: the wake lights it at s_brightness_pct. The
+      // screensaver: it set its own 40 % from s_brightness_pct (the user's level).
+      if (!_screen_off) applyBrightness((uint8_t)s_dim_saved);
+      s_dim_saved = -1;
+    }
+  }
+#endif
   ScreenIdleClock::holdWhileSplash(_last_input_ms, (uint32_t)now, s_splash_root != nullptr);
   if (!_screen_off &&
       ScreenIdleClock::due((uint32_t)now, (uint32_t)_last_input_ms, _screen_timeout_ms)) {
@@ -94835,12 +96073,6 @@ void UITask::loop() {
 #if defined(TLORA_PAGER)
   pagerHapticsIdleTick();   // vibration motor back to standby once its pattern has run out
   pagerImuIdleTick();       // and the accelerometer off once no app is reading it
-#if !defined(WADA_WEB)
-  {
-    static uint32_t s_wifi_ps_ms = 0;
-    if (now - s_wifi_ps_ms >= 1000) { s_wifi_ps_ms = now; pagerWifiPsUpdate(-1); }
-  }
-#endif
   {
     // The stored charging limits (Settings > Battery > Charging), once, as soon as
     // the loop runs: TLoraPagerBoard::begin() starts at the safe defaults.
@@ -94907,12 +96139,6 @@ void UITask::loop() {
 #if defined(HAS_THINKNODE_M9)
   pagerLowBatteryTick(now);
 #endif
-#if defined(ESP32) && defined(HAS_THINKNODE_M9) && !defined(WADA_WEB)
-  {
-    static uint32_t s_wifi_ps_ms = 0;
-    if (now - s_wifi_ps_ms >= 1000) { s_wifi_ps_ms = now; pagerWifiPsUpdate(-1); }
-  }
-#endif
   uiCp("ui:keys");
   for (int kbi = 0; kbi < 12; ++kbi) {
     int key = m9KeyboardReadKey();
@@ -94967,6 +96193,15 @@ void UITask::loop() {
   serviceLockscreen();
 #endif
   serviceLockingCountdown(now);
+#endif
+#if WADA_WIFI_PS_DARK
+  {   // catch app clients coming and going for the dark-screen modem sleep (all S3 boards)
+    static uint32_t s_wifi_ps_ms = 0;
+    if (now - s_wifi_ps_ms >= 1000) { s_wifi_ps_ms = now; pagerWifiPsUpdate(-1); }
+  }
+#endif
+#if CAP_LOWBATT_GUARD
+  lowBatteryGuardTick(now);
 #endif
 #if CAP_EXT_KEYBOARD
   bleKbdUiTick();   // external Bluetooth/CardKB/P4 clip-on keyboards: update presence and route keys
@@ -95416,11 +96651,42 @@ void UITask::loop() {
   if (g_web_mirror.active() && g_web_mirror.takeFullRepaint())
     lv_obj_invalidate(lv_scr_act());
 #endif
+  {   // Persistent alerts: remind about chats still unread (persistArm)
+    static uint32_t s_persist_ms = 0;
+    static bool s_notif_migrated = false;
+    const uint32_t nowp = millis();
+    if (nowp - s_persist_ms >= 1000) {
+      s_persist_ms = nowp;
+      // Once, when the channels are loaded: the old per-name mutes become levels.
+      if (!s_notif_migrated && nowp > 15000) { s_notif_migrated = true; notifyPrefs::migrateLegacy(chanSecretByName); }
+      for (auto& p : s_persist) {
+        if (!p.used) continue;
+        const int ti = findThreadByName(p.thread, p.channel);
+        if (ti < 0 || _ui_threads[ti].unread == 0 || nowp - p.start_ms > 65u * 60000u) { p.used = false; continue; }
+        if ((int32_t)(nowp - p.next_ms) < 0) continue;
+        if (!dndActive()) {   // no catch-up reminders when Do Not Disturb ends
+#if defined(HAS_UI_SOUND) || defined(HAS_TANMATSU)
+          if (!isBuzzerQuiet()) uiPlaySlot(p.slot);
+#endif
+#if defined(HAS_UI_VIBRATE)
+          if (touchPrefsGetVibrate()) uiVibrateSlot(p.slot);
+#endif
+          if (s_sflash.count) screenFlashStart(0);
+        }
+        uint32_t gap = (uint32_t)notifyPrefs::remindMinutes() << (p.step + 1);
+        if (gap > 15) gap = 15;
+        if (p.step < 8) p.step++;
+        p.next_ms = nowp + gap * 60000u;
+      }
+    }
+  }
   uiCp("ui:lvgl");
-#if defined(TLORA_PAGER) || defined(HAS_THINKNODE_M9)
+  darkRenderUpdate(_screen_off);
+#if defined(ESP32) && !defined(WADA_WEB)
   const uint32_t lv_next_ms = lv_timer_handler();
   // When LVGL has nothing due for a couple of ms, yield 1 ms back to FreeRTOS
-  // instead of spinning Core 1 at 100%.
+  // instead of spinning the core at 100%: the idle task then halts the CPU until
+  // the next tick. First on the Pager and the M9; every board since beta_117.
   if (lv_next_ms >= 2) vTaskDelay(1);
 #else
   lv_timer_handler();

@@ -216,6 +216,8 @@ bool touchPrefsSetAppGridLarge(bool on);
  *  screen is off and all activity gates pass. Default OFF. */
 bool touchPrefsGetSleepIdle();
 bool touchPrefsSetSleepIdle(bool on);
+bool touchPrefsGetLightSleep();      // automatic light sleep (PM builds, #960), default off
+void touchPrefsSetLightSleep(bool on);
 
 /* UI-size preset. Large-screen boards retain their 0..2 percentage mapping;
  * V4-R8 uses 0..2 font-only presets, and T-Pager uses four 0..3 semantic font
@@ -310,6 +312,10 @@ bool    touchPrefsSetCompactChat(bool on);
  * (the missed-messages class). Opt-in, default off = stock receive path. */
 bool    touchPrefsGetRxQueue();
 bool    touchPrefsSetRxQueue(bool on);
+#if defined(WADA_RX_POWER_SAVING)
+bool    touchPrefsGetRxDutyCycle();
+bool    touchPrefsSetRxDutyCycle(bool on);
+#endif
 uint32_t touchPrefsGetAppHide();       // v46: app-drawer hide bitmask (Store page toggles)
 bool     touchPrefsSetAppHide(uint32_t mask);
 bool    touchPrefsGetRetryEcho();      // v44/v45: auto-retry sends until echoed/ACKed (opt-in)
@@ -649,6 +655,8 @@ bool    touchPrefsGetCityOnHome();             // Home shows the city the GPS fi
 void    touchPrefsSetCityOnHome(bool on);
 bool    touchPrefsGetClock12h();               // 12-hour clock (default false = 24h)
 void    touchPrefsSetClock12h(bool on);
+bool    touchPrefsGetMeshClock();              // show the time two signed peers agree on (#939, default off)
+void    touchPrefsSetMeshClock(bool on);
 bool    touchPrefsGetNavMenubarKeys();         // show per-tab nav hotkey letters over the menubar (default false = hidden)
 void    touchPrefsSetNavMenubarKeys(bool on);
 bool    touchPrefsGetScrollReverse();          // invert trackball/scrollball direction (default false)
@@ -724,9 +732,11 @@ void     touchPrefsSetBattDayMah(uint32_t v); // (0xFFFF = not known). Not in th
 uint32_t touchPrefsGetBattUse();             // average draw on battery: 0.1 mA low 16 bits, minutes seen high
 void     touchPrefsSetBattUse(uint32_t v);
 #endif
-#if defined(TLORA_PAGER) || defined(HAS_THINKNODE_M9) || defined(HAS_M9_IMU)
-bool     touchPrefsGetLowBattWarn();         // warn at 20 / 10 %, switch off at 3 % (default on)
+// Low battery warning / switch-off (default on): Pager and M9 by state of charge, and
+// since beta_117 the T-Deck and V4 by voltage (CAP_LOWBATT_GUARD).
+bool     touchPrefsGetLowBattWarn();
 void     touchPrefsSetLowBattWarn(bool on);
+#if defined(TLORA_PAGER) || defined(HAS_THINKNODE_M9) || defined(HAS_M9_IMU)
 bool     touchPrefsGetFaceDownQuiet();       // lying face down: screen off, no sound or vibration (default off)
 void     touchPrefsSetFaceDownQuiet(bool on);
 bool     touchPrefsGetPickupWake();          // lifting it off a table lights the screen (default off)
@@ -747,6 +757,9 @@ constexpr int TOUCH_CHMUTE_NAME = 32;
 constexpr uint8_t TOUCH_CHMUTE_MSG = 0x1;
 constexpr uint8_t TOUCH_CHMUTE_MEN = 0x2;
 uint8_t touchPrefsGetChannelMute(const char* name);
+int  touchPrefsChannelMuteCount();
+bool touchPrefsChannelMuteAt(int i, char* name, size_t cap, uint8_t* flags);
+void touchPrefsClearChannelMutes();
 void    touchPrefsSetChannelMute(const char* name, uint8_t flags);
 bool    touchPrefsGetChannelEmoji(const char* name, char* out, size_t cap);  // a conversation's avatar emoji (channel or chat); false/empty = its glyph
 bool    touchPrefsSetChannelEmoji(const char* name, const char* utf8);       // empty/null clears back to the glyph; false when the table is full
@@ -866,6 +879,18 @@ enum : uint8_t { TOUCH_BG_AURORA = 0, TOUCH_BG_AURORA_MOVING = 1, TOUCH_BG_COLOR
                  TOUCH_BG_NONE = 4 };   // NONE: the plain theme (black by night, its light grey-white by day)
 // Settings > GPS > Save battery: the receiver rests between position checks, this
 // often (index into 2 / 5 / 15 / 30 minutes). The battery saver implies it.
+// Bluetooth idle-off (beta_117, the Battery profile): minutes of dark screen with no phone
+// connected before advertising stops; it resumes when the screen wakes. 0 = never.
+// Touch wakes the screen (beta_117, #87): 0 = with the screen dark, touches are ignored
+// and only a button or key wakes it (accidental touches in a pocket). Default on.
+bool    touchPrefsGetTouchWakes();
+void    touchPrefsSetTouchWakes(bool on);
+// The Heltec V4 Expansion Kit's IO button (beta_117, #419): the action for a press and for
+// a hold (UITask's kBtnActions; 0 = the default, Back / Home).
+uint8_t touchPrefsGetIoButton(bool hold);
+void    touchPrefsSetIoButton(bool hold, uint8_t action);
+uint8_t touchPrefsGetBleIdleMin();
+void    touchPrefsSetBleIdleMin(uint8_t min);
 bool    touchPrefsGetGpsSaver();
 void    touchPrefsSetGpsSaver(bool on);
 uint8_t touchPrefsGetGpsSaverEvery();

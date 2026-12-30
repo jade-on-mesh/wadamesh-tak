@@ -97,6 +97,19 @@ if [ "$MODE" = "beta" ] && [ -z "${WADA_REPLACE_PUBLISHED:-}" ] && command -v gh
   fi
 fi
 
+# The core must come from its pushed GitHub tag: a local dev archive (file://) would
+# build bins nobody else can reproduce, and the tag may not even exist yet.
+CORE_ARCHIVE="$(sed -nE 's/^core_archive[[:space:]]*=[[:space:]]*(.*)$/\1/p' platformio.ini | head -1)"
+case "$CORE_ARCHIVE" in
+  https://github.com/ALLFATHER-BV/meshcomod/archive/refs/tags/*) ;;
+  *) echo "ERROR: platformio.ini core_archive is not the GitHub tag URL ($CORE_ARCHIVE)."
+     echo "       Push the core tag (scripts/cut-core-tag.sh) and restore the URL first."; exit 1 ;;
+esac
+# Nor any other package from this machine (the light-sleep framework while it is local).
+if grep -nE '^[^;]*(file|symlink):///' platformio.ini; then
+  echo "ERROR: platformio.ini uses a local package (above). Publish it and use its URL first."; exit 1
+fi
+
 if [ "$MODE" = "beta" ]; then
   # 2b. TEST build: compile all PlatformIO boards (tag + version embedded) into the beta archive + feed.
   # Firmware data (About screen + the app's device info) is derived here, never
